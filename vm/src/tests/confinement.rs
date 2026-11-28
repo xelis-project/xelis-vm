@@ -50,7 +50,7 @@ fn native_calls_charge_the_registered_cost_once() {
         _: &ModuleMetadata<'metadata, ()>,
         context: &mut VMContext,
     ) -> Result<(), EnvironmentError> {
-        scope.return_owned(OwnedValue::from(0u64), context.gas_meter())
+        scope.return_owned(OwnedValue::from(0u64), context)
     }
 
     fn asynchronous<'metadata, 'a, 'ty, 'r>(
@@ -535,7 +535,7 @@ fn resume_closure<'call, 'ty, 'r>(
     let result = scope.as_u64(scope.argument(0)?)?;
     let array = scope.retained(0)?;
     let element = scope.array_pop(array)?;
-    scope.return_owned(OwnedValue::from(result + scope.as_u64(element)?), context.gas_meter())
+    scope.return_owned(OwnedValue::from(result + scope.as_u64(element)?), context)
 }
 
 fn invoke_closure<'call, 'metadata>(
@@ -826,7 +826,7 @@ fn produce_buffer<'call, 'metadata>(
 ) -> Result<(), EnvironmentError> {
     let mut bytes = vec![7; 1024];
     metadata.metadata.store(bytes.as_mut_ptr(), Ordering::Relaxed);
-    scope.return_owned(OwnedValue::Bytes(bytes), context.gas_meter())
+    scope.return_owned(OwnedValue::Bytes(bytes), context)
 }
 
 fn echo_buffer<'metadata, 'a, 'ty, 'r>(

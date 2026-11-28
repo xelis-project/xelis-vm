@@ -318,10 +318,10 @@ fn match_<'code, 'a: 'r, 'ty: 'a, 'r, M>(backend: &Backend<'a, 'ty, 'r, M>, stac
                 Primitive::Integer(PrimitiveInteger::U32(v)) => match_range!(U32, v),
                 Primitive::Integer(PrimitiveInteger::U64(v)) => match_range!(U64, v),
                 Primitive::Integer(PrimitiveInteger::U128(v)) => match_range!(U128, v),
-                _ => actual.equals(expected_ref, heap, context.gas_meter())?
+                _ => actual.equals(expected_ref, heap, context)?
             }
         } else {
-            actual.equals(expected_ref, heap, context.gas_meter())?
+            actual.equals(expected_ref, heap, context)?
         };
         matches
     };

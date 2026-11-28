@@ -1,7 +1,7 @@
 use matriochka::Error as AnyError;
 use silex_bytecode::ChunkReaderError;
 use silex_environment::EnvironmentError;
-use silex_types::{HeapError, ValueError};
+use silex_types::{GasError, HeapError, ValueError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -101,9 +101,15 @@ impl From<ValueError> for VMError {
     fn from(error: ValueError) -> Self {
         match error {
             ValueError::HeapError(error) => Self::HeapError(error),
-            ValueError::Gas(error) => EnvironmentError::from(error).into(),
+            ValueError::Gas(error) => error.into(),
             ValueError::InvalidMapKey => EnvironmentError::InvalidKeyType.into(),
             other => Self::ValueError(other),
         }
+    }
+}
+
+impl From<GasError> for VMError {
+    fn from(error: GasError) -> Self {
+        EnvironmentError::from(error).into()
     }
 }

@@ -2,7 +2,7 @@ use matriochka::Error as ContextError;
 use serde::{Serialize, Serializer};
 use silex_types::{
     traits::DynSerializable,
-    GasMeter,
+    VMContext,
     Opaque,
     OwnedValue,
     Primitive,
@@ -191,7 +191,7 @@ fn runtime_capabilities_include_owned_keys_and_shared_runtime_children() {
         let child = heap.import_owned(opaque);
         let child = heap.insert(child);
         let object = heap.insert(RuntimeValue::Object(vec![child.clone(), child]));
-        let map = RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(key, object)], &mut GasMeter::default()).unwrap()));
+        let map = RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(key, object)], &mut VMContext::default()).unwrap()));
         let slots = heap.len();
         assert_eq!(map.is_serializable(&heap), binary);
         assert_eq!(map.is_json_serializable(&heap), json);

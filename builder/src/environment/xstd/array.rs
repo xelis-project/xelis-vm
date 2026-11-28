@@ -209,7 +209,7 @@ fn index_of<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMeta
     context.increase_gas_usage((vec.len() as u64) * 5)?;
 
     for (i, v) in vec.iter().enumerate() {
-        if v.as_ref(heap).equals(handle, heap, context.gas_meter())? {
+        if v.as_ref(heap).equals(handle, heap, context)? {
             return Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U32(i as u32)).into()))
         }
     }
@@ -253,7 +253,7 @@ fn contains<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMeta
     context.increase_gas_usage((vec.len() as u64) * 5)?;
 
     for value in vec {
-        if value.as_ref(heap).equals(handle, heap, context.gas_meter())? {
+        if value.as_ref(heap).equals(handle, heap, context)? {
             return Ok(SysCallResult::Return(Primitive::Boolean(true).into()));
         }
     }

@@ -224,7 +224,7 @@ opcode_fn!(bitwise_shr_assign, opcode_op_assign, op, >>);
 pub fn eq<'code, 'a: 'r, 'ty: 'a, 'r, M>(_: &Backend<'a, 'ty, 'r, M>, stack: &mut Stack<M>, _: &mut ChunkManager, _: &mut ChunkReader<'code>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> Result<InstructionResult<'a, M>, VMError> {
     let right = stack.pop_stack()?;
     let left = stack.pop_stack()?;
-    let equal = left.as_ref(heap).equals(right.as_ref(heap), heap, context.gas_meter())?;
+    let equal = left.as_ref(heap).equals(right.as_ref(heap), heap, context)?;
     stack.push_stack_unchecked(Primitive::Boolean(equal).into());
     Ok(InstructionResult::Nothing)
 }

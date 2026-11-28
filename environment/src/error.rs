@@ -79,6 +79,7 @@ impl From<GasError> for EnvironmentError {
         match error {
             GasError::NotEnoughGas { limit, actual } => Self::NotEnoughGas { limit, actual },
             GasError::Overflow => Self::GasOverflow,
+            GasError::OutOfMemory => Self::OutOfMemory,
         }
     }
 }

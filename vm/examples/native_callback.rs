@@ -31,7 +31,7 @@ fn resume<'call, 'ty, 'r>(
 
     // Portable results use the active meter when importing them rebuilds maps.
     // This scalar result needs no hashing or equality charges.
-    scope.return_owned(OwnedValue::from(result + original), context.gas_meter())
+    scope.return_owned(OwnedValue::from(result + original), context)
 }
 
 fn invoke<'call, 'metadata, 'ty, 'r>(

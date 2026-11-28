@@ -10,7 +10,7 @@ use std::{
 
 use super::*;
 use crate::{
-    GasMeter,
+    VMContext,
     Opaque,
     OpaqueWrapper,
     OwnedValue,
@@ -144,7 +144,7 @@ fn maps_release_shared_payloads_once() {
     let mut heap = unsafe { Heap::new() };
     let drops = Arc::new(AtomicUsize::new(0));
     let child = probe(&mut heap, &drops);
-    drop(RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(OwnedValue::from(0u8), child.clone()), (OwnedValue::from(1u8), child)], &mut GasMeter::default()).unwrap())));
+    drop(RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(OwnedValue::from(0u8), child.clone()), (OwnedValue::from(1u8), child)], &mut VMContext::default()).unwrap())));
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert!(heap.is_empty());
 }

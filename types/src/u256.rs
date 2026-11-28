@@ -9,21 +9,21 @@ use std::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{GasMapKey, GasMeter, ValueError};
+use crate::{GasMapKey, VMContext, ValueError};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, JsonSchema)]
 #[schemars(with = "String", description = "A 256-bit unsigned integer represented as a decimal string.")]
 pub struct U256([u64; 4]);
 
 impl GasMapKey for U256 {
-    fn hash_in<H: Hasher>(&self, state: &mut H, gas: &mut GasMeter) -> Result<(), ValueError> {
-        gas.charge(Self::HASH_GAS_COST)?;
+    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        context.increase_gas_usage(Self::HASH_GAS_COST)?;
         self.hash(state);
         Ok(())
     }
 
-    fn equals(&self, other: &Self, gas: &mut GasMeter) -> Result<bool, ValueError> {
-        gas.charge(Self::EQ_GAS_COST)?;
+    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+        context.increase_gas_usage(Self::EQ_GAS_COST)?;
         Ok(self == other)
     }
 }

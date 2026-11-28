@@ -216,7 +216,7 @@ impl<'vm, 'a: 'r, 'ty: 'a, 'r, M: 'static> Execution<'vm, 'a, 'ty, 'r, M> {
 
     pub(super) async fn run(&mut self, heap: &mut Heap) -> Result<OwnedValue, VMError> {
         for value in mem::take(&mut self.pending_values) {
-            let value = heap.import_owned_in(value, self.context.gas_meter())?;
+            let value = heap.import_owned_in(value, self.context)?;
             self.stack.push_stack(value.into())?;
         }
 
@@ -465,6 +465,6 @@ impl<'vm, 'a: 'r, 'ty: 'a, 'r, M: 'static> Execution<'vm, 'a, 'ty, 'r, M> {
             return Err(VMError::StackNotCleaned(self.stack.count()));
         }
 
-        heap.export_in(end_value, self.context.gas_meter()).map_err(VMError::from)
+        heap.export_in(end_value, self.context).map_err(VMError::from)
     }
 }

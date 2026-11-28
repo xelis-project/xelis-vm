@@ -15,4 +15,3 @@ thiserror.workspace = true
 silex-types.workspace = true
 silex-bytecode.workspace = true
 futures.workspace = true
-runtime-context.workspace = true

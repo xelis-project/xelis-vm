@@ -61,10 +61,10 @@ pub fn new_map<'code, 'a: 'r, 'ty: 'a, 'r, M>(_: &Backend<'a, 'ty, 'r, M>, stack
         let value = stack.pop_stack()?;
         // Export directly to immutable key data without detaching an
         // intermediate runtime graph first.
-        let key = heap.export_in(stack.pop_stack()?, context.gas_meter())?;
+        let key = heap.export_in(stack.pop_stack()?, context)?;
         let value = value.into_owned(heap)?;
         let value = heap.insert(value);
-        map.insert(key, value, context.gas_meter())?;
+        map.insert(key, value, context)?;
     }
 
     let map = RuntimeValue::Map(Box::new(map));

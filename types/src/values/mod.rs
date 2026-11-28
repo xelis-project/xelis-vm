@@ -14,7 +14,7 @@ use serde::{
     Serializer,
 };
 
-use super::{GasMeter, Type, U256};
+use super::{VMContext, Type, U256};
 
 mod integer;
 mod range;
@@ -129,11 +129,11 @@ impl Default for Primitive {
 }
 
 impl GasMapKey for Primitive {
-    fn hash_in<H: Hasher>(&self, state: &mut H, gas: &mut GasMeter) -> Result<(), ValueError> {
+    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
-            Self::Integer(PrimitiveInteger::U256(_)) => gas.charge(U256::HASH_GAS_COST)?,
+            Self::Integer(PrimitiveInteger::U256(_)) => context.increase_gas_usage(U256::HASH_GAS_COST)?,
             Self::Range(range) if matches!(range.as_ref(), PrimitiveRange::U256(_)) => {
-                gas.charge(2 * U256::HASH_GAS_COST)?;
+                context.increase_gas_usage(2 * U256::HASH_GAS_COST)?;
             }
             _ => {}
         }
@@ -142,15 +142,15 @@ impl GasMapKey for Primitive {
         Ok(())
     }
 
-    fn equals(&self, other: &Self, gas: &mut GasMeter) -> Result<bool, ValueError> {
+    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
             (
                 Self::Integer(PrimitiveInteger::U256(left)),
                 Self::Integer(PrimitiveInteger::U256(right)),
-            ) => left.equals(right, gas),
+            ) => left.equals(right, context),
             (Self::Range(left), Self::Range(right)) => match (left.as_ref(), right.as_ref()) {
                 (PrimitiveRange::U256(left), PrimitiveRange::U256(right)) => {
-                    Ok(left.start.equals(&right.start, gas)? && left.end.equals(&right.end, gas)?)
+                    Ok(left.start.equals(&right.start, context)? && left.end.equals(&right.end, context)?)
                 }
                 _ => Ok(left == right),
             },

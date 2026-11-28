@@ -10,7 +10,6 @@ use std::{
 use futures::future::BoxFuture;
 use silex_bytecode::Module;
 use silex_types::{
-    GasMeter,
     Heap,
     Opaque,
     OwnedValue,
@@ -115,11 +114,11 @@ enum Action<M> {
 ///
 /// ```compile_fail
 /// use silex_environment::NativeScope;
-/// use silex_types::{GasMeter, OwnedValue};
-/// fn alias<'call>(scope: &mut NativeScope<'call, ()>, gas: &mut GasMeter) {
+/// use silex_types::{OwnedValue, VMContext};
+/// fn alias<'call>(scope: &mut NativeScope<'call, ()>, context: &mut VMContext<'_, '_>) {
 ///     let view = scope.argument(0).unwrap();
 ///     let text = scope.as_string(view).unwrap();
-///     scope.replace(view, OwnedValue::from(42u64), gas).unwrap();
+///     scope.replace(view, OwnedValue::from(42u64), context).unwrap();
 ///     println!("{text}");
 /// }
 /// ```
@@ -221,15 +220,15 @@ impl<'call, M: 'static> NativeScope<'call, M> {
     }
 
     /// Copy portable data using the execution's meter for any rebuilt maps.
-    pub fn snapshot(&self, view: ValueView<'call>, gas: &mut GasMeter) -> Result<OwnedValue, EnvironmentError> {
-        Ok(self.heap.snapshot_in(self.value(view), gas)?)
+    pub fn snapshot(&self, view: ValueView<'call>, context: &mut VMContext<'_, '_>) -> Result<OwnedValue, EnvironmentError> {
+        Ok(self.heap.snapshot_in(self.value(view), context)?)
     }
 
     /// Consume this scope root as portable data, moving unique buffers. Copied
     /// views of the consumed root subsequently observe null.
-    pub fn take_owned(&mut self, view: ValueView<'call>, gas: &mut GasMeter) -> Result<OwnedValue, EnvironmentError> {
+    pub fn take_owned(&mut self, view: ValueView<'call>, context: &mut VMContext<'_, '_>) -> Result<OwnedValue, EnvironmentError> {
         let value = self.roots[view.index].take();
-        Ok(self.heap.export_in(value, gas)?)
+        Ok(self.heap.export_in(value, context)?)
     }
 
     pub fn array_len(&self, view: ValueView<'call>) -> Result<usize, EnvironmentError> {
@@ -251,14 +250,14 @@ impl<'call, M: 'static> NativeScope<'call, M> {
     }
 
     /// Import portable data and charge map reconstruction before exposing a view.
-    pub fn owned(&mut self, value: OwnedValue, gas: &mut GasMeter) -> Result<ValueView<'call>, EnvironmentError> {
-        let value = self.heap.import_owned_in(value, gas)?;
+    pub fn owned(&mut self, value: OwnedValue, context: &mut VMContext<'_, '_>) -> Result<ValueView<'call>, EnvironmentError> {
+        let value = self.heap.import_owned_in(value, context)?;
         self.roots.push(value.into());
         Ok(Self::view(self.roots.len() - 1))
     }
 
-    pub fn replace(&mut self, view: ValueView<'call>, value: OwnedValue, gas: &mut GasMeter) -> Result<(), EnvironmentError> {
-        let value = self.heap.import_owned_in(value, gas)?;
+    pub fn replace(&mut self, view: ValueView<'call>, value: OwnedValue, context: &mut VMContext<'_, '_>) -> Result<(), EnvironmentError> {
+        let value = self.heap.import_owned_in(value, context)?;
         self.heap.replace_stack(&mut self.roots[view.index], value);
         Ok(())
     }
@@ -269,8 +268,8 @@ impl<'call, M: 'static> NativeScope<'call, M> {
         self.result = Some(Action::Return(view.index));
     }
 
-    pub fn return_owned(&mut self, value: OwnedValue, gas: &mut GasMeter) -> Result<(), EnvironmentError> {
-        let view = self.owned(value, gas)?;
+    pub fn return_owned(&mut self, value: OwnedValue, context: &mut VMContext<'_, '_>) -> Result<(), EnvironmentError> {
+        let view = self.owned(value, context)?;
         self.return_value(view);
         Ok(())
     }

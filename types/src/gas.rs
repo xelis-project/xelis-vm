@@ -6,6 +6,8 @@ pub enum GasError {
     NotEnoughGas { limit: u64, actual: u64 },
     #[error("Gas overflow")]
     Overflow,
+    #[error("Out of memory")]
+    OutOfMemory,
 }
 
 /// Execution-local accounting shared by the VM and opaque value operations.

@@ -244,13 +244,15 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
         }
     });
     let hash_cost = options.hash_cost.map(|cost| quote! {
-        fn pre_hash_cost(&self, gas: &mut __SilexGasMeter) -> __SilexResult<(), __SilexValueError> {
-            Ok(gas.charge(#cost)?)
+        fn pre_hash_cost(&self, context: &mut __SilexVMContext<'_, '_>) -> __SilexResult<(), __SilexValueError> {
+            let cost = #cost;
+            Ok(context.increase_gas_usage(cost)?)
         }
     });
     let eq_cost = options.eq_cost.map(|cost| quote! {
-        fn pre_eq_cost(&self, gas: &mut __SilexGasMeter) -> __SilexResult<(), __SilexValueError> {
-            Ok(gas.charge(#cost)?)
+        fn pre_eq_cost(&self, context: &mut __SilexVMContext<'_, '_>) -> __SilexResult<(), __SilexValueError> {
+            let cost = #cost;
+            Ok(context.increase_gas_usage(cost)?)
         }
     });
     let size = options.size.map(|size| {
@@ -329,7 +331,6 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
             };
             #[allow(unused_imports)]
             use #path::{
-                GasMeter as __SilexGasMeter,
                 Heap as __SilexHeap,
                 HeapError as __SilexHeapError,
                 Opaque as __SilexOpaque,
@@ -337,6 +338,7 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
                 OpaqueChildMut as __SilexOpaqueChildMut,
                 OpaqueValue as __SilexOpaqueValue,
                 RuntimeOpaque as __SilexRuntimeOpaque,
+                VMContext as __SilexVMContext,
                 ValueError as __SilexValueError,
                 traits::{
                     DynEq as __SilexDynEq,
@@ -385,9 +387,9 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
 ///   before each metered hash.
 /// - `eq_cost = expression`: enable equality and charge the given `u64` gas
 ///   before each metered comparison, including map collisions.
-///   Both expressions can refer to `self`. The macro implements the
-///   `OpaqueValue::pre_hash_cost` and `OpaqueValue::pre_eq_cost` hooks for
-///   the options provided.
+///   Both expressions can refer to `self` and the execution `context`.
+///   The macro implements the corresponding `OpaqueValue::pre_hash_cost`
+///   and `OpaqueValue::pre_eq_cost` hooks.
 /// - `size = expression`: override the size used for value accounting.
 /// - `validate = expression`: override `OpaqueValue::validate`. The expression
 ///   can refer to `self` and must return `Result<(), ValueError>`.

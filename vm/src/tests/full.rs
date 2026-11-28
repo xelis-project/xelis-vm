@@ -19,7 +19,6 @@ use silex_types::{
         DynType,
         JSONHelper,
     },
-    GasMeter,
     Opaque,
     OpaqueValue,
     OwnedValue,
@@ -1766,14 +1765,12 @@ impl OpaqueValue for CapabilityValue {
         self.eq.then_some(self)
     }
 
-    fn pre_hash_cost(&self, gas: &mut GasMeter) -> Result<(), ValueError> {
-        gas.charge(self.hash_cost)?;
-        Ok(())
+    fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        context.increase_gas_usage(self.hash_cost).map_err(ValueError::from)
     }
 
-    fn pre_eq_cost(&self, gas: &mut GasMeter) -> Result<(), ValueError> {
-        gas.charge(self.eq_cost)?;
-        Ok(())
+    fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        context.increase_gas_usage(self.eq_cost).map_err(ValueError::from)
     }
 }
 

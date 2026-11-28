@@ -19,7 +19,7 @@ pub fn constant<'code, 'a: 'r, 'ty: 'a, 'r, M>(backend: &Backend<'a, 'ty, 'r, M>
     debug!("constant load at {}", index);
 
     let constant = backend.get_constant_with_id(index)?;
-    let constant = heap.import_in(constant, context.gas_meter())?;
+    let constant = heap.import_in(constant, context)?;
 
     let memory_usage = constant.calculate_memory_usage(heap, context.memory_left())?;
     context.increase_memory_usage_unchecked(memory_usage)?;

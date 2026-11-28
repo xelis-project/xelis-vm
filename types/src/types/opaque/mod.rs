@@ -25,7 +25,7 @@ use traits::*;
 
 use super::Type;
 use crate::{
-    GasMeter,
+    VMContext,
     Heap,
     HeapError,
     IdentifierType,
@@ -310,13 +310,13 @@ pub trait OpaqueValue: AsAny + DynType + JSONHelper + Debug {
     }
 
     /// Prepay the gas cost of a metered hash. The default adds no charge.
-    fn pre_hash_cost(&self, _: &mut GasMeter) -> Result<(), ValueError> {
+    fn pre_hash_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         Ok(())
     }
 
     /// Prepay the gas cost of a metered comparison, including map collisions.
     /// The default adds no charge.
-    fn pre_eq_cost(&self, _: &mut GasMeter) -> Result<(), ValueError> {
+    fn pre_eq_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         Ok(())
     }
 
@@ -363,7 +363,7 @@ pub trait Opaque: OpaqueValue + Send + Sync {
 fn opaque_equals(
     left: &dyn OpaqueValue,
     right: &dyn OpaqueValue,
-    gas: &mut GasMeter,
+    context: &mut VMContext<'_, '_>,
 ) -> Result<bool, ValueError> {
     if left.get_type() != right.get_type() {
         return Ok(false);
@@ -371,7 +371,7 @@ fn opaque_equals(
 
     match (left.as_eq(), right.as_eq()) {
         (Some(left_eq), Some(right_eq)) => {
-            left.pre_eq_cost(gas)?;
+            left.pre_eq_cost(context)?;
             Ok(left_eq.is_equal(right_eq))
         }
         _ => Err(ValueError::EqualityNotSupported),
@@ -446,16 +446,16 @@ impl Hash for OpaqueWrapper {
 
 impl OpaqueWrapper {
     /// VM equality; unlike host PartialEq this always uses the execution's meter.
-    pub fn equals(&self, other: &Self, gas: &mut GasMeter) -> Result<bool, ValueError> {
-        opaque_equals(self.inner(), other.inner(), gas)
+    pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+        opaque_equals(self.inner(), other.inner(), context)
     }
 
     /// VM hashing, with the same type tags as the portable host Hash adapter.
-    pub fn hash_in(&self, state: &mut dyn Hasher, gas: &mut GasMeter) -> Result<(), ValueError> {
+    pub fn hash_in(&self, state: &mut dyn Hasher, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         let hashable = self.as_hashable()
             .ok_or(ValueError::HashingNotSupported)?;
 
-        self.inner.pre_hash_cost(gas)?;
+        self.inner.pre_hash_cost(context)?;
         self.get_type_id().hash(&mut &mut *state);
         self.inner.get_type().hash(&mut &mut *state);
         hashable.dyn_hash(state);

@@ -245,15 +245,15 @@ impl<M: 'static> AsyncHandler<M> {
         match self {
             Self::Prepared { future, state, callback, retained } => {
                 let response = future.await?;
-                let response = heap.import_owned_in(response, context.gas_meter())?;
+                let response = heap.import_owned_in(response, context)?;
                 resume_owned(state, callback, retained, vec![response.into()], heap, context)
             }
             Self::Owned(handler) => {
-                let instance = instance.ok().map(|value| heap.export_in(value.take(), context.gas_meter())).transpose()?;
-                let params = params.iter_mut().map(|value| heap.export_in(value.take(), context.gas_meter()))
+                let instance = instance.ok().map(|value| heap.export_in(value.take(), context)).transpose()?;
+                let params = params.iter_mut().map(|value| heap.export_in(value.take(), context))
                     .collect::<Result<Vec<_>, _>>()?;
                 let value = handler(instance, params, metadata, context).await?;
-                Ok(SysCallResult::Return(heap.import_owned_in(value, context.gas_meter())?.into()))
+                Ok(SysCallResult::Return(heap.import_owned_in(value, context)?.into()))
             }
             Self::Unchecked(UncheckedFunction(RawHandler::Async(handler))) => {
                 handler(instance, params, metadata, context, heap).await

@@ -16,7 +16,7 @@ use super::{
     RuntimeOpaque,
 };
 use crate::{
-    GasMeter,
+    VMContext,
     Heap,
     HeapError,
     OpaqueChildMut,
@@ -36,9 +36,9 @@ pub struct RuntimeOpaqueWrapper {
 }
 
 impl RuntimeOpaqueWrapper {
-    /// Compare an execution-local or portable payload with execution gas.
-    pub fn equals(&self, other: &Self, gas: &mut GasMeter) -> Result<bool, ValueError> {
-        opaque_equals(self.inner(), other.inner(), gas)
+    /// Compare an execution-local or portable payload using the execution context.
+    pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+        opaque_equals(self.inner(), other.inner(), context)
     }
 
     /// Wrap portable host data for runtime use.

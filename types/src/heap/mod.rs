@@ -12,7 +12,7 @@ use slot::HeapSlot;
 use storage::StorageCell;
 
 use crate::{
-    GasMeter,
+    VMContext,
     OpaqueChildMut,
     OwnedMap,
     OwnedValue,
@@ -176,8 +176,8 @@ impl Heap {
     }
 
     /// Import execution data, metering hashing and equality when maps are rebuilt.
-    pub fn import_in(&mut self, value: &OwnedValue, gas: &mut GasMeter) -> Result<RuntimeValue, ValueError> {
-        value.to_runtime_value_in(self, gas)
+    pub fn import_in(&mut self, value: &OwnedValue, context: &mut VMContext<'_, '_>) -> Result<RuntimeValue, ValueError> {
+        value.to_runtime_value_in(self, context)
     }
 
     /// Consume host data without execution metering, moving buffers and keys.
@@ -187,11 +187,11 @@ impl Heap {
     }
 
     /// Consume execution data, charging any map reconstruction to the caller.
-    pub fn import_owned_in(&mut self, root: OwnedValue, gas: &mut GasMeter) -> Result<RuntimeValue, ValueError> {
-        self.import_owned_impl(root, Some(gas))
+    pub fn import_owned_in(&mut self, root: OwnedValue, context: &mut VMContext<'_, '_>) -> Result<RuntimeValue, ValueError> {
+        self.import_owned_impl(root, Some(context))
     }
 
-    fn import_owned_impl(&mut self, mut root: OwnedValue, mut gas: Option<&mut GasMeter>) -> Result<RuntimeValue, ValueError> {
+    fn import_owned_impl(&mut self, mut root: OwnedValue, mut context: Option<&mut VMContext<'_, '_>>) -> Result<RuntimeValue, ValueError> {
         match &mut root {
             OwnedValue::Primitive(value) => return Ok(RuntimeValue::Primitive(mem::take(value))),
             OwnedValue::Bytes(value) => return Ok(RuntimeValue::Bytes(mem::take(value))),
@@ -230,8 +230,8 @@ impl Heap {
                 Work::Map(keys) => {
                     let values = results.drain(results.len() - keys.len()..);
                     let values = keys.into_iter().zip(values).map(|(key, value)| (key, self.insert(value)));
-                    let map = match gas.as_deref_mut() {
-                        Some(gas) => RuntimeMap::from_entries(values, gas)?,
+                    let map = match context.as_deref_mut() {
+                        Some(context) => RuntimeMap::from_entries(values, context)?,
                         None => RuntimeMap::from_entries_unmetered(values),
                     };
                     results.push(RuntimeValue::Map(Box::new(map)));
@@ -249,11 +249,11 @@ impl Heap {
     }
 
     /// Copy execution data, including the cost of rebuilding portable maps.
-    pub fn snapshot_in(&self, root: &RuntimeValue, gas: &mut GasMeter) -> Result<OwnedValue, ValueError> {
-        self.snapshot_impl(root, Some(gas))
+    pub fn snapshot_in(&self, root: &RuntimeValue, context: &mut VMContext<'_, '_>) -> Result<OwnedValue, ValueError> {
+        self.snapshot_impl(root, Some(context))
     }
 
-    fn snapshot_impl(&self, root: &RuntimeValue, mut gas: Option<&mut GasMeter>) -> Result<OwnedValue, ValueError> {
+    fn snapshot_impl(&self, root: &RuntimeValue, mut context: Option<&mut VMContext<'_, '_>>) -> Result<OwnedValue, ValueError> {
         match root {
             RuntimeValue::Primitive(value) => return Ok(OwnedValue::Primitive(value.clone())),
             RuntimeValue::Bytes(value) => return Ok(OwnedValue::Bytes(value.clone())),
@@ -293,7 +293,7 @@ impl Heap {
                 }
                 Work::Map(keys) => {
                     let values = output.split_off(output.len() - keys.len());
-                    output.push(Self::portable_map(keys.into_iter().zip(values), gas.as_deref_mut())?);
+                    output.push(Self::portable_map(keys.into_iter().zip(values), context.as_deref_mut())?);
                 }
             }
         }
@@ -307,14 +307,14 @@ impl Heap {
     }
 
     /// Snapshot a stack value using the active execution budget.
-    pub fn snapshot_stack_in(&self, root: &StackValue, gas: &mut GasMeter) -> Result<OwnedValue, ValueError> {
-        self.snapshot_in(root.as_ref(self), gas)
+    pub fn snapshot_stack_in(&self, root: &StackValue, context: &mut VMContext<'_, '_>) -> Result<OwnedValue, ValueError> {
+        self.snapshot_in(root.as_ref(self), context)
     }
 
-    fn portable_map(entries: impl IntoIterator<Item = (OwnedValue, OwnedValue)>, gas: Option<&mut GasMeter>) -> Result<OwnedValue, ValueError> {
-        match gas {
+    fn portable_map(entries: impl IntoIterator<Item = (OwnedValue, OwnedValue)>, context: Option<&mut VMContext<'_, '_>>) -> Result<OwnedValue, ValueError> {
+        match context {
             None => Ok(OwnedValue::Map(entries.into_iter().collect())),
-            Some(gas) => Ok(OwnedMap::from_entries(entries, gas)?.into()),
+            Some(context) => Ok(OwnedMap::from_entries(entries, context)?.into()),
         }
     }
 
@@ -325,11 +325,11 @@ impl Heap {
     }
 
     /// Export execution data, charging hashes and comparisons even on final return.
-    pub fn export_in(&mut self, value: StackValue, gas: &mut GasMeter) -> Result<OwnedValue, ValueError> {
-        self.export_impl(value, Some(gas))
+    pub fn export_in(&mut self, value: StackValue, context: &mut VMContext<'_, '_>) -> Result<OwnedValue, ValueError> {
+        self.export_impl(value, Some(context))
     }
 
-    fn export_impl(&mut self, value: StackValue, mut gas: Option<&mut GasMeter>) -> Result<OwnedValue, ValueError> {
+    fn export_impl(&mut self, value: StackValue, mut context: Option<&mut VMContext<'_, '_>>) -> Result<OwnedValue, ValueError> {
         enum Work {
             Visit(RuntimeValue),
             Array(usize),
@@ -373,7 +373,7 @@ impl Heap {
                 }
                 Work::Map(keys) => {
                     let children = output.split_off(output.len() - keys.len());
-                    output.push(Self::portable_map(keys.into_iter().zip(children), gas.as_deref_mut())?);
+                    output.push(Self::portable_map(keys.into_iter().zip(children), context.as_deref_mut())?);
                 }
             }
         }

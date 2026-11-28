@@ -1,6 +1,5 @@
 mod error;
 mod function;
-mod context;
 mod scope;
 pub use scope::{NativeScope, ValueView, NativeState, NativeCallback};
 mod identity_hasher;
@@ -15,7 +14,7 @@ use silex_types::Reference;
 pub use better_any::*;
 pub use error::EnvironmentError;
 pub use function::*;
-pub use context::*;
+pub use silex_types::VMContext;
 pub use identity_hasher::*;
 
 /// Environment is used to store all the registered functions and structures

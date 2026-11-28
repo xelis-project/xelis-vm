@@ -40,16 +40,16 @@ fn len<'metadata, M>(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'metadata
 
 fn contains_key<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     let key = &parameters[0];
-    let k = heap.snapshot_stack_in(key, context.gas_meter())?;
-    let contains = zelf?.as_ref(heap).as_map()?.contains_key(&k, context.gas_meter())?;
+    let k = heap.snapshot_stack_in(key, context)?;
+    let contains = zelf?.as_ref(heap).as_map()?.contains_key(&k, context)?;
     Ok(SysCallResult::Return(Primitive::Boolean(contains).into()))
 }
 
 fn get<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     let key = &parameters[0];
-    let k = heap.snapshot_stack_in(key, context.gas_meter())?;
+    let k = heap.snapshot_stack_in(key, context)?;
     let value = zelf?.as_ref(heap).as_map()?
-        .get(&k, context.gas_meter())?;
+        .get(&k, context)?;
 
     Ok(SysCallResult::Return(match value {
         Some(v) => v.clone_value(heap).into(),
@@ -60,7 +60,7 @@ fn get<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<
 fn insert<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     // Export directly to immutable owned key data; no detached runtime copy
     // is needed before crossing this boundary.
-    let key = heap.export_in(parameters.remove(0), context.gas_meter())?;
+    let key = heap.export_in(parameters.remove(0), context)?;
     let zelf = zelf?;
     let len = zelf.as_ref(heap).as_map()?.len();
 
@@ -72,7 +72,7 @@ fn insert<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetada
     let value = param.into_owned(heap)?;
 
     let value = heap.insert(value);
-    let previous = zelf.as_mut(heap).as_mut_map()?.insert(key, value, context.gas_meter())?;
+    let previous = zelf.as_mut(heap).as_mut_map()?.insert(key, value, context)?;
 
     Ok(SysCallResult::Return(match previous {
         Some(v) => v.into(),
@@ -82,7 +82,7 @@ fn insert<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetada
 
 fn shift_remove<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     // Export consumes the argument while preserving any remaining aliases.
-    let key = heap.export_in(parameters.remove(0), context.gas_meter())?;
+    let key = heap.export_in(parameters.remove(0), context)?;
 
     let zelf = zelf?;
     let map = zelf.as_mut(heap)
@@ -91,7 +91,7 @@ fn shift_remove<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &Module
     // pay based on O(N)
     context.increase_gas_usage(map.len() as _)?;
 
-    let value = map.shift_remove(&key, context.gas_meter())?;
+    let value = map.shift_remove(&key, context)?;
     Ok(SysCallResult::Return(match value {
         Some(v) => v.into(),
         None => Primitive::Null.into(),
@@ -100,13 +100,13 @@ fn shift_remove<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &Module
 
 fn swap_remove<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     // Export consumes the argument while preserving any remaining aliases.
-    let key = heap.export_in(parameters.remove(0), context.gas_meter())?;
+    let key = heap.export_in(parameters.remove(0), context)?;
 
     context.increase_gas_usage(key.calculate_memory_usage(context.memory_left())? as u64)?;
 
     let value = zelf?.as_mut(heap)
         .as_mut_map()?
-        .swap_remove(&key, context.gas_meter())?;
+        .swap_remove(&key, context)?;
 
     Ok(SysCallResult::Return(match value {
         Some(v) => v.into(),
@@ -130,7 +130,7 @@ fn keys<'metadata, M>(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'metadat
         let map = value.as_map()?;
         context.increase_gas_usage((map.len() as u64) * 8)?;
         let keys = map.keys().map(|key| {
-            let key = heap.import_in(key, context.gas_meter())?;
+            let key = heap.import_in(key, context)?;
             Ok(heap.insert(key))
         }).collect::<Result<Vec<_>, EnvironmentError>>()?;
         Ok(keys)
@@ -158,7 +158,7 @@ fn entries<'metadata, M>(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'meta
         let map = value.as_map()?;
         context.increase_gas_usage((map.len() as u64) * 10)?;
         let entries = map.iter().map(|(key, value)| {
-            let key = heap.import_in(key, context.gas_meter())?;
+            let key = heap.import_in(key, context)?;
             let key = heap.insert(key);
             Ok(heap.insert(RuntimeValue::Object(vec![key, value.clone()])))
         }).collect::<Result<Vec<_>, EnvironmentError>>()?;

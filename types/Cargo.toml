@@ -14,6 +14,7 @@ hex = { workspace = true, features = ["serde"] }
 indexmap = { workspace = true, features = ["serde"] }
 hashbrown.workspace = true
 lazy_static.workspace = true
+runtime-context.workspace = true
 schemars = { workspace = true, features = ["indexmap2"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

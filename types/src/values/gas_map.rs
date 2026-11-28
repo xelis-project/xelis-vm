@@ -16,25 +16,25 @@ use indexmap::{
     IndexMap,
 };
 
-use crate::{GasMeter, ValueError};
+use crate::{VMContext, ValueError};
 
-/// A key that can hash and compare itself with an execution gas meter.
+/// A key that can hash and compare itself with the execution context.
 /// Successful operations must agree with `Hash` and `Eq`.
 /// The default implementations use those traits without charging gas.
 pub trait GasMapKey: Hash + Eq {
     /// Hash this key, charging any gas due before the work it covers.
-    fn hash_in<H: Hasher>(&self, state: &mut H, _: &mut GasMeter) -> Result<(), ValueError> {
+    fn hash_in<H: Hasher>(&self, state: &mut H, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         self.hash(state);
         Ok(())
     }
 
     /// Compare two keys, charging any gas due before the work it covers.
-    fn equals(&self, other: &Self, _: &mut GasMeter) -> Result<bool, ValueError> {
+    fn equals(&self, other: &Self, _: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         Ok(self == other)
     }
 }
 
-/// An insertion-ordered map that passes the caller's gas meter to key operations.
+/// An insertion-ordered map that passes the caller's execution context to key operations.
 /// The backing map and mutable keys are private.
 /// Cloning copies IndexMap's cached hashes without hashing or comparing keys.
 #[derive(Debug, Clone)]
@@ -48,10 +48,10 @@ pub struct GasMap<K, V> {
 fn key_hash<K: GasMapKey, V>(
     map: &IndexMap<K, V>,
     key: &K,
-    gas: &mut GasMeter,
+    context: &mut VMContext<'_, '_>,
 ) -> Result<u64, ValueError> {
     let mut state = map.hasher().build_hasher();
-    key.hash_in(&mut state, gas)?;
+    key.hash_in(&mut state, context)?;
 
     Ok(state.finish())
 }
@@ -63,10 +63,10 @@ fn key_hash<K: GasMapKey, V>(
 fn compare_key<K: GasMapKey>(
     key: &K,
     candidate: &K,
-    gas: &mut GasMeter,
+    context: &mut VMContext<'_, '_>,
     error: &mut Option<ValueError>,
 ) -> bool {
-    match key.equals(candidate, gas) {
+    match key.equals(candidate, context) {
         Ok(equal) => equal,
         Err(err) => {
             *error = Some(err);
@@ -82,11 +82,11 @@ fn entry<'a, K: GasMapKey, V>(
     map: &'a mut IndexMap<K, V>,
     key: &K,
     hash: u64,
-    gas: &mut GasMeter,
+    context: &mut VMContext<'_, '_>,
 ) -> Result<RawEntryMut<'a, K, V, RandomState>, ValueError> {
     let mut error = None;
     let entry = map.raw_entry_mut_v1().from_hash(hash, |candidate| {
-        compare_key(key, candidate, gas, &mut error)
+        compare_key(key, candidate, context, &mut error)
     });
 
     if let Some(error) = error {
@@ -108,13 +108,13 @@ impl<K: GasMapKey, V> GasMap<K, V> {
     /// Build a map using the same metering as individual insertions.
     pub fn from_entries(
         entries: impl IntoIterator<Item = (K, V)>,
-        gas: &mut GasMeter,
+        context: &mut VMContext<'_, '_>,
     ) -> Result<Self, ValueError> {
         let entries = entries.into_iter();
         let mut map = Self::with_capacity(entries.size_hint().0);
 
         for (key, value) in entries {
-            map.insert(key, value, gas)?;
+            map.insert(key, value, context)?;
         }
 
         Ok(map)
@@ -129,11 +129,11 @@ impl<K: GasMapKey, V> GasMap<K, V> {
 
     /// Hash the query once and meter each candidate comparison until it matches.
     #[inline]
-    pub fn get<'a>(&'a self, key: &K, gas: &mut GasMeter) -> Result<Option<&'a V>, ValueError> {
-        let hash = key_hash(&self.entries, key, gas)?;
+    pub fn get<'a>(&'a self, key: &K, context: &mut VMContext<'_, '_>) -> Result<Option<&'a V>, ValueError> {
+        let hash = key_hash(&self.entries, key, context)?;
         let mut error = None;
         let found = self.entries.raw_entry_v1().from_hash(hash, |candidate| {
-            compare_key(key, candidate, gas, &mut error)
+            compare_key(key, candidate, context, &mut error)
         });
 
         if let Some(error) = error {
@@ -144,8 +144,8 @@ impl<K: GasMapKey, V> GasMap<K, V> {
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &K, gas: &mut GasMeter) -> Result<bool, ValueError> {
-        Ok(self.get(key, gas)?.is_some())
+    pub fn contains_key(&self, key: &K, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+        Ok(self.get(key, context)?.is_some())
     }
 
     /// Meter an insertion or update, including every collision comparison.
@@ -154,11 +154,11 @@ impl<K: GasMapKey, V> GasMap<K, V> {
         &mut self,
         key: K,
         value: V,
-        gas: &mut GasMeter,
+        context: &mut VMContext<'_, '_>,
     ) -> Result<Option<V>, ValueError> {
-        let hash = key_hash(&self.entries, &key, gas)?;
+        let hash = key_hash(&self.entries, &key, context)?;
 
-        match entry(&mut self.entries, &key, hash, gas)? {
+        match entry(&mut self.entries, &key, hash, context)? {
             RawEntryMut::Occupied(mut entry) => Ok(Some(entry.insert(value))),
             RawEntryMut::Vacant(entry) => {
                 // A regular insertion would compute the hash a second time.
@@ -169,20 +169,20 @@ impl<K: GasMapKey, V> GasMap<K, V> {
     }
 
     #[inline]
-    pub fn shift_remove(&mut self, key: &K, gas: &mut GasMeter) -> Result<Option<V>, ValueError> {
-        let hash = key_hash(&self.entries, key, gas)?;
+    pub fn shift_remove(&mut self, key: &K, context: &mut VMContext<'_, '_>) -> Result<Option<V>, ValueError> {
+        let hash = key_hash(&self.entries, key, context)?;
 
-        match entry(&mut self.entries, key, hash, gas)? {
+        match entry(&mut self.entries, key, hash, context)? {
             RawEntryMut::Occupied(entry) => Ok(Some(entry.shift_remove())),
             RawEntryMut::Vacant(_) => Ok(None),
         }
     }
 
     #[inline]
-    pub fn swap_remove(&mut self, key: &K, gas: &mut GasMeter) -> Result<Option<V>, ValueError> {
-        let hash = key_hash(&self.entries, key, gas)?;
+    pub fn swap_remove(&mut self, key: &K, context: &mut VMContext<'_, '_>) -> Result<Option<V>, ValueError> {
+        let hash = key_hash(&self.entries, key, context)?;
 
-        match entry(&mut self.entries, key, hash, gas)? {
+        match entry(&mut self.entries, key, hash, context)? {
             RawEntryMut::Occupied(entry) => Ok(Some(entry.swap_remove())),
             RawEntryMut::Vacant(_) => Ok(None),
         }

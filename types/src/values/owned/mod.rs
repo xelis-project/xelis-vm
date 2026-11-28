@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use crate::{
     Either,
     GasMapKey,
-    GasMeter,
+    VMContext,
     Heap,
     Opaque,
     OpaqueWrapper,
@@ -148,9 +148,9 @@ impl Hash for OwnedValue {
 impl GasMapKey for OwnedValue {
     /// Compare portable data during execution, metering comparisons as needed.
     /// Charge only comparisons that are reached, preserving early returns.
-    fn equals(&self, other: &Self, gas: &mut GasMeter) -> Result<bool, ValueError> {
+    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
-            (Self::Primitive(a), Self::Primitive(b)) => return a.equals(b, gas),
+            (Self::Primitive(a), Self::Primitive(b)) => return a.equals(b, context),
             (Self::Bytes(a), Self::Bytes(b)) => return Ok(a == b),
             _ => {}
         }
@@ -158,13 +158,13 @@ impl GasMapKey for OwnedValue {
         while let Some((left, right)) = work.pop() {
             match (left, right) {
                 (Self::Primitive(a), Self::Primitive(b)) => {
-                    if !a.equals(b, gas)? {
+                    if !a.equals(b, context)? {
                         return Ok(false);
                     }
                 }
                 (Self::Bytes(a), Self::Bytes(b)) if a == b => {}
                 (Self::Opaque(a), Self::Opaque(b)) => {
-                    if !a.equals(b, gas)? {
+                    if !a.equals(b, context)? {
                         return Ok(false);
                     }
                 }
@@ -184,9 +184,9 @@ impl GasMapKey for OwnedValue {
 
     /// Hash a VM key, charging each metered operation as it is reached.
     /// Type tags and traversal order match the portable host Hash adapter.
-    fn hash_in<H: Hasher>(&self, state: &mut H, gas: &mut GasMeter) -> Result<(), ValueError> {
+    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
-            Self::Primitive(value) => return value.hash_in(state, gas),
+            Self::Primitive(value) => return value.hash_in(state, context),
             Self::Bytes(value) => {
                 12u8.hash(state);
                 value.hash(state);
@@ -197,7 +197,7 @@ impl GasMapKey for OwnedValue {
         let mut work = vec![self];
         while let Some(value) = work.pop() {
             match value {
-                Self::Primitive(value) => value.hash_in(state, gas)?,
+                Self::Primitive(value) => value.hash_in(state, context)?,
                 Self::Bytes(value) => {
                     12u8.hash(state);
                     value.hash(state);
@@ -208,7 +208,7 @@ impl GasMapKey for OwnedValue {
                     }
 
                     10u8.hash(state);
-                    value.hash_in(state, gas)?;
+                    value.hash_in(state, context)?;
                 }
                 Self::Object(values) => {
                     11u8.hash(state);
@@ -246,21 +246,21 @@ impl OwnedValue {
 
     /// Convert borrowed execution data without cloning whole maps first:
     /// rebuilding maps must happen through the metered insertion path.
-    pub fn to_runtime_value_in(&self, heap: &mut Heap, gas: &mut GasMeter) -> Result<RuntimeValue, ValueError> {
+    pub fn to_runtime_value_in(&self, heap: &mut Heap, context: &mut VMContext<'_, '_>) -> Result<RuntimeValue, ValueError> {
         match self {
             Self::Primitive(p) => return Ok(RuntimeValue::Primitive(p.clone())),
             Self::Opaque(p) => return Ok(RuntimeValue::Opaque(p.deep_clone().into())),
             Self::Bytes(b) => return Ok(RuntimeValue::Bytes(b.clone())),
             _ => {}
         }
-        self.to_nested_runtime_value_impl(heap, Some(gas))
+        self.to_nested_runtime_value_impl(heap, Some(context))
     }
 
     fn to_nested_runtime_value(&self, heap: &mut Heap) -> RuntimeValue {
         self.to_nested_runtime_value_impl(heap, None).expect("host import")
     }
 
-    fn to_nested_runtime_value_impl<'value>(&'value self, heap: &mut Heap, mut gas: Option<&mut GasMeter>) -> Result<RuntimeValue, ValueError> {
+    fn to_nested_runtime_value_impl<'value>(&'value self, heap: &mut Heap, mut context: Option<&mut VMContext<'_, '_>>) -> Result<RuntimeValue, ValueError> {
         enum Work<'a> {
             Visit(&'a OwnedValue),
             BuildArray(usize),
@@ -280,8 +280,8 @@ impl OwnedValue {
                 Work::BuildMap(keys) => {
                     let start = results.len() - keys.len();
                     let entries = keys.into_iter().zip(results.drain(start..)).map(|(key, value)| (key, heap.insert(value)));
-                    let map = match gas.as_deref_mut() {
-                        Some(gas) => RuntimeMap::from_entries(entries, gas)?,
+                    let map = match context.as_deref_mut() {
+                        Some(context) => RuntimeMap::from_entries(entries, context)?,
                         None => RuntimeMap::from_entries_unmetered(entries),
                     };
                     results.push(RuntimeValue::Map(Box::new(map)));

@@ -1,9 +1,8 @@
 use std::ops::{Deref, DerefMut};
 
 use runtime_context::Context;
-use silex_types::GasMeter;
 
-use crate::EnvironmentError;
+use crate::{GasError, GasMeter};
 
 pub struct VMContext<'ty, 'r> {
     // main Context
@@ -37,6 +36,13 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
         Self::with_context(Context::new())
     }
 
+    /// Create a context with a specific execution gas limit.
+    pub fn with_gas_limit(limit: u64) -> Self {
+        let mut context = Self::new();
+        context.set_gas_limit(limit);
+        context
+    }
+
     // Create a new VMContext with a specific Context
     #[inline]
     pub fn with_context(context: Context<'ty, 'r>) -> Self {
@@ -58,8 +64,8 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
 
     // Increase the gas limit by N
     #[inline(always)]
-    pub fn increase_gas_limit(&mut self, gas: u64) -> Result<(), EnvironmentError> {
-        self.gas.increase_limit(gas).map_err(Into::into)
+    pub fn increase_gas_limit(&mut self, gas: u64) -> Result<(), GasError> {
+        self.gas.increase_limit(gas)
     }
 
     // Get current gas limit
@@ -94,8 +100,8 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
 
     // Increase the gas usage by a specific amount
     #[inline]
-    pub fn increase_gas_usage(&mut self, gas: u64) -> Result<(), EnvironmentError> {
-        self.gas.charge(gas).map_err(Into::into)
+    pub fn increase_gas_usage(&mut self, gas: u64) -> Result<(), GasError> {
+        self.gas.charge(gas)
     }
 
     #[inline]
@@ -126,12 +132,12 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
     // functions whose result must be allocated before it can be returned to
     // the VM and accounted for normally.
     #[inline(always)]
-    pub fn ensure_memory_available(&self, memory: usize) -> Result<(), EnvironmentError> {
+    pub fn ensure_memory_available(&self, memory: usize) -> Result<(), GasError> {
         let new_memory = self.current_memory.checked_add(memory)
-            .ok_or_else(|| EnvironmentError::OutOfMemory)?;
+            .ok_or(GasError::OutOfMemory)?;
 
         if new_memory > self.max_memory_usage {
-            return Err(EnvironmentError::OutOfMemory);
+            return Err(GasError::OutOfMemory);
         }
 
         Ok(())
@@ -144,11 +150,11 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
     }
 
     #[inline]
-    fn handle_peak_memory(&mut self) -> Result<(), EnvironmentError> {
+    fn handle_peak_memory(&mut self) -> Result<(), GasError> {
         if let Some(growth) = self.current_memory.checked_sub(self.peak_memory) {
             let gas = (growth as u64)
                 .checked_mul(self.memory_price_per_byte)
-                .ok_or_else(|| EnvironmentError::GasOverflow)?;
+                .ok_or(GasError::Overflow)?;
 
             self.increase_gas_usage(gas)?;
             self.peak_memory = self.current_memory;
@@ -160,7 +166,7 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
     // Increase the memory usage by a specific amount
     // Ethereum-style: Only pay gas when growing beyond peak memory
     #[inline]
-    pub fn increase_memory_usage(&mut self, memory: usize) -> Result<(), EnvironmentError> {
+    pub fn increase_memory_usage(&mut self, memory: usize) -> Result<(), GasError> {
         self.ensure_memory_available(memory)?;
         self.current_memory += memory;
 
@@ -172,7 +178,7 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
     // enforces the VM memory ceiling and protects the counter from overflow.
     // Ethereum-style: Only pay gas when growing beyond peak memory
     #[inline]
-    pub fn increase_memory_usage_unchecked(&mut self, memory: usize) -> Result<(), EnvironmentError> {
+    pub fn increase_memory_usage_unchecked(&mut self, memory: usize) -> Result<(), GasError> {
         self.ensure_memory_available(memory)?;
         self.current_memory += memory;
         self.handle_peak_memory()

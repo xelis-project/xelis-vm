@@ -13,7 +13,7 @@ use super::{
 use crate::{
     opaque::OpaqueWrapper,
     GasMapKey,
-    GasMeter,
+    VMContext,
     Heap,
     Opaque,
     OpaqueValue,
@@ -650,9 +650,9 @@ impl RuntimeValue {
         }
     }
 
-    pub fn equals(&self, other: &Self, heap: &Heap, gas: &mut GasMeter) -> Result<bool, ValueError> {
+    pub fn equals(&self, other: &Self, heap: &Heap, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
-            (Self::Primitive(left), Self::Primitive(right)) => return left.equals(right, gas),
+            (Self::Primitive(left), Self::Primitive(right)) => return left.equals(right, context),
             (Self::Bytes(left), Self::Bytes(right)) => return Ok(left == right),
             _ => {}
         }
@@ -660,12 +660,12 @@ impl RuntimeValue {
         while let Some((left, right)) = work.pop() {
             match (left, right) {
                 (Self::Primitive(a), Self::Primitive(b)) => {
-                    if !a.equals(b, gas)? {
+                    if !a.equals(b, context)? {
                         return Ok(false);
                     }
                 }
                 (Self::Opaque(a), Self::Opaque(b)) => {
-                    if !a.equals(b, gas)? {
+                    if !a.equals(b, context)? {
                         return Ok(false);
                     }
                 }
@@ -675,7 +675,7 @@ impl RuntimeValue {
                 }
                 (Self::Map(a), Self::Map(b)) if a.len() == b.len() => {
                     for ((ak, av), (bk, bv)) in a.iter().zip(b.iter()) {
-                        if !ak.equals(bk, gas)? {
+                        if !ak.equals(bk, context)? {
                             return Ok(false);
                         }
                         work.push((av.as_ref(heap), bv.as_ref(heap)));
@@ -824,7 +824,7 @@ mod tests {
         let mut heap = unsafe { Heap::new() };
         let shared = heap.insert(RuntimeValue::Bytes(vec![1, 2, 3]));
         let map_child = shared.clone();
-        let map = RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(OwnedValue::from(7u8), map_child)], &mut GasMeter::default()).unwrap()));
+        let map = RuntimeValue::Map(Box::new(RuntimeMap::from_entries([(OwnedValue::from(7u8), map_child)], &mut VMContext::default()).unwrap()));
         let map = heap.insert(map);
         let first = shared.clone();
         let original = RuntimeValue::Object(vec![first, map]);

@@ -1,5 +1,5 @@
 use silex_environment::{EnvironmentError, VMContext};
-use silex_types::{PrimitiveInteger, StackValue, Heap};
+use silex_types::{GasError, Heap, PrimitiveInteger, StackValue};
 
 #[test]
 fn temporary_values_are_restored_when_operations_return_errors() {
@@ -31,7 +31,7 @@ fn heap_can_be_cleared_after_temporary_borrows_finish() {
 fn memory_price_overflow_is_an_error_and_does_not_wrap_gas() {
     let mut context = VMContext::new();
     context.set_memory_price_per_byte(u64::MAX);
-    assert!(matches!(context.increase_memory_usage(2), Err(EnvironmentError::GasOverflow)));
+    assert_eq!(context.increase_memory_usage(2), Err(GasError::Overflow));
     assert_eq!(context.current_gas_usage(), 0);
 }
 

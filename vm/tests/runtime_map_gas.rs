@@ -8,6 +8,7 @@ use silex_compiler::Compiler;
 use silex_lexer::Lexer;
 use silex_parser::Parser;
 use xelis_vm::{
+    tid,
     traits::{DynEq, DynHash},
     EnvironmentError,
     FunctionHandler,
@@ -25,21 +26,26 @@ static EQ_CALLS: AtomicUsize = AtomicUsize::new(0);
 static HASH_COSTS: AtomicUsize = AtomicUsize::new(0);
 static EQ_COSTS: AtomicUsize = AtomicUsize::new(0);
 
+struct Rates {
+    hash: u64,
+    eq: u64,
+}
+
+tid! { impl<'a> TidAble<'a> for Rates }
+
 #[derive(Debug, Clone, Opaque)]
 #[opaque(
     hash_cost = {
         HASH_COSTS.fetch_add(1, Ordering::Relaxed);
-        self.hash_cost
+        context.get::<Rates>().unwrap().hash
     },
     eq_cost = {
         EQ_COSTS.fetch_add(1, Ordering::Relaxed);
-        self.eq_cost
+        context.get::<Rates>().unwrap().eq
     }
 )]
 struct Probe {
     id: u64,
-    hash_cost: u64,
-    eq_cost: u64,
 }
 
 impl DynHash for Probe {
@@ -69,19 +75,17 @@ fn execute(
     for counter in [&HASH_CALLS, &EQ_CALLS, &HASH_COSTS, &EQ_COSTS] {
         counter.store(0, Ordering::Relaxed);
     }
-    let mut builder = EnvironmentBuilder::<(u64, u64)>::default();
+    let mut builder = EnvironmentBuilder::<()>::default();
     let ty = Type::Opaque(builder.register_opaque::<Probe>("Probe", true));
     builder.register_native_function(
         "probe",
         None,
         vec![("id", Type::U64)],
         unsafe {
-            FunctionHandler::<(u64, u64)>::sync_unchecked(|_, params, metadata, _, heap| {
+            FunctionHandler::sync_unchecked(|_, params, _, _, heap| {
                 Ok(SysCallResult::Return(
                     Probe {
                         id: params[0].as_u64(heap)?,
-                        hash_cost: metadata.metadata.0,
-                        eq_cost: metadata.metadata.1,
                     }
                     .into(),
                 ))
@@ -94,16 +98,16 @@ fn execute(
     let (program, _) = Parser::with(tokens.into_iter(), &builder).parse().unwrap();
     let environment = builder.build();
     let module = Compiler::new(&program, &environment).compile().unwrap();
-    let rates = (hash_cost, eq_cost);
     let mut vm = VM::default();
     vm.append_module(ModuleMetadata {
         module: (&module).into(),
         environment: (&environment).into(),
-        metadata: (&rates).into(),
+        metadata: (&()).into(),
     })
     .unwrap();
     vm.invoke_entry_chunk(0).unwrap();
     vm.context_mut().set_gas_limit(limit);
+    vm.context_mut().insert(Rates { hash: hash_cost, eq: eq_cost });
     let result = vm.run_blocking();
     (result, vm.context().current_gas_usage())
 }
