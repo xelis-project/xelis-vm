@@ -138,6 +138,10 @@ fn opaques_serialize_as_owned_variants_without_changing_costs() {
     let schema = serde_json::to_value(schemars::schema_for!(OwnedValue)).unwrap();
     assert_eq!(schema["title"], "OwnedValue");
     assert!(schema.to_string().contains("opaque"));
+    let bytes = schema["anyOf"].as_array().unwrap().iter()
+        .find(|variant| variant["properties"]["type"]["const"] == "bytes")
+        .unwrap();
+    assert_eq!(bytes["properties"]["value"]["type"], "string");
     assert_eq!(
         Primitive::Integer(PrimitiveInteger::U8(1))
             .get_type()
@@ -184,7 +188,7 @@ fn maps_and_bytes_serialize_without_proxy_value_types() {
     let encoded = serde_json::to_value(&value).unwrap();
     assert_eq!(encoded, json!({"type":"map", "value":[[
         {"type":"object", "value":[{"type":"u8", "value":1}]},
-        {"type":"bytes", "value":[0, 255]}
+        {"type":"bytes", "value":"00ff"}
     ]]}));
     assert_eq!(serde_json::from_value::<OwnedValue>(encoded).unwrap(), value);
 

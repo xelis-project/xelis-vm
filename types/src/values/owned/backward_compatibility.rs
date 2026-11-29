@@ -1,8 +1,4 @@
 //! Decode current OwnedValue JSON and the ValueCell JSON from master.
-//!
-//! Serialization and the schema remain in the current format. To remove legacy
-//! support, restore derived Deserialize on OwnedValue (including serde_map's
-//! deserialize_with on Map) and remove this module.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer};
@@ -15,7 +11,7 @@ use crate::{OpaqueWrapper, Primitive};
 #[serde(rename_all = "snake_case", tag = "type", content = "value")]
 enum CompatibleValue {
     Opaque(OpaqueWrapper),
-    Bytes(CompatibleBytes),
+    Bytes(#[serde(deserialize_with = "hex::serde::deserialize")] Vec<u8>),
     Object(Vec<OwnedValue>),
     #[serde(deserialize_with = "serde_map::deserialize")]
     Map(IndexMap<OwnedValue, OwnedValue>),
@@ -23,13 +19,6 @@ enum CompatibleValue {
     Primitive(LegacyPrimitive),
     #[serde(untagged)]
     CurrentPrimitive(Primitive),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CompatibleBytes {
-    Current(Vec<u8>),
-    Legacy(#[serde(with = "hex::serde")] Vec<u8>),
 }
 
 #[derive(Deserialize)]
@@ -45,9 +34,7 @@ impl<'de> Deserialize<'de> for OwnedValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(match CompatibleValue::deserialize(deserializer)? {
             CompatibleValue::Opaque(value) => Self::Opaque(value),
-            CompatibleValue::Bytes(
-                CompatibleBytes::Current(value) | CompatibleBytes::Legacy(value),
-            ) => Self::Bytes(value),
+            CompatibleValue::Bytes(value) => Self::Bytes(value),
             CompatibleValue::Object(values) => Self::Object(values),
             CompatibleValue::Map(values) => Self::Map(values),
             CompatibleValue::Primitive(LegacyPrimitive::Opaque(value)) => Self::Opaque(value),
@@ -129,17 +116,20 @@ mod tests {
     }
 
     #[test]
-    fn bytes_decode_arrays_and_legacy_hex() {
+    fn bytes_round_trip_as_hex() {
         for (hex, bytes) in [
             ("", vec![]),
             ("000aff", vec![0, 10, 255]),
             ("00Aaff", vec![0, 170, 255]),
         ] {
-            let current = json!({"type": "bytes", "value": bytes});
             let expected = OwnedValue::Bytes(bytes);
-            assert_decodes(current.clone(), &expected);
             assert_decodes(json!({"type": "bytes", "value": hex}), &expected);
-            assert_eq!(serde_json::to_value(&expected).unwrap(), current);
+            let encoded = serde_json::to_value(&expected).unwrap();
+            assert_eq!(
+                encoded,
+                json!({"type": "bytes", "value": hex.to_ascii_lowercase()})
+            );
+            assert_decodes(encoded, &expected);
         }
     }
 
@@ -201,7 +191,8 @@ mod tests {
         for input in [
             json!({"type": "bytes", "value": "0"}),
             json!({"type": "bytes", "value": "zz"}),
-            json!({"type": "bytes", "value": [256]}),
+            json!({"type": "bytes", "value": [0, 255]}),
+            json!({"type": "bytes", "value": []}),
             json!({"type": "primitive", "value": {"type": "u8", "value": 256}}),
             json!({"type": "primitive", "value": {"type": "u64", "value": 42}}),
             json!({"type": "primitive", "value": {"type": "object", "value": []}}),

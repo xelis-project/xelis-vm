@@ -43,6 +43,7 @@ mod backward_compatibility;
 #[serde(rename_all = "snake_case", tag = "type", content = "value")]
 pub enum OwnedValue {
     Opaque(OpaqueWrapper),
+    #[schemars(with = "String", description = "Bytes represented as a lowercase hexadecimal string")]
     Bytes(Vec<u8>),
     Object(Vec<OwnedValue>),
     #[schemars(with = "Vec<(OwnedValue, OwnedValue)>")]

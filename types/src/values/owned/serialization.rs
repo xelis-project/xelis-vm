@@ -50,7 +50,7 @@ impl Serialize for Value<'_> {
             }
             OwnedValue::Bytes(value) => {
                 state.serialize_field("type", "bytes")?;
-                state.serialize_field("value", value)?;
+                state.serialize_field("value", &hex::encode(value))?;
             }
             OwnedValue::Object(values) => {
                 state.serialize_field("type", "object")?;
