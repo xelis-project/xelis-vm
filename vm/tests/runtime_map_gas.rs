@@ -126,11 +126,11 @@ fn programs_pay_for_collisions_and_result_export() {
         result.unwrap();
         let (result, charged) = execute(code, 7, 11, u64::MAX);
         result.unwrap();
-        assert_eq!(charged - baseline, hashes as u64 * 7 + comparisons as u64 * 11, "{code}");
+        assert_eq!(charged - baseline, hashes as u64 * 7 + comparisons as u64 * 2 * 11, "{code}");
         assert_eq!(HASH_CALLS.load(Ordering::Relaxed), hashes);
         assert_eq!(HASH_COSTS.load(Ordering::Relaxed), hashes);
         assert_eq!(EQ_CALLS.load(Ordering::Relaxed), comparisons);
-        assert_eq!(EQ_COSTS.load(Ordering::Relaxed), comparisons);
+        assert_eq!(EQ_COSTS.load(Ordering::Relaxed), comparisons * 2);
     }
 
     let (_, baseline) = execute(returning_map, 0, 0, u64::MAX);

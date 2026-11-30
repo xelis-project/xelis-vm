@@ -314,7 +314,7 @@ pub trait OpaqueValue: AsAny + DynType + JSONHelper + Debug {
         Ok(())
     }
 
-    /// Prepay the gas cost of a metered comparison, including map collisions.
+    /// Prepay this operand's share of a metered comparison, including map collisions.
     /// The default adds no charge.
     fn pre_eq_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         Ok(())
@@ -372,6 +372,7 @@ fn opaque_equals(
     match (left.as_eq(), right.as_eq()) {
         (Some(left_eq), Some(right_eq)) => {
             left.pre_eq_cost(context)?;
+            right.pre_eq_cost(context)?;
             Ok(left_eq.is_equal(right_eq))
         }
         _ => Err(ValueError::EqualityNotSupported),

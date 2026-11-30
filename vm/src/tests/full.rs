@@ -1848,7 +1848,7 @@ fn test_dynamic_operations_charge_vm_gas_and_propagate_exhaustion() {
         baseline.unwrap();
         let (result, gas) = execute(&code(7, 11), u64::MAX);
         result.unwrap();
-        assert_eq!(gas - baseline_gas, hashes * 7 + comparisons * 11, "{operation}");
+        assert_eq!(gas - baseline_gas, hashes * 7 + comparisons * 2 * 11, "{operation}");
 
         // The ordinary execution fits comfortably; the opaque operation itself
         // exceeds the remaining budget and must surface the VM gas error.

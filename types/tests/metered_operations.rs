@@ -99,12 +99,19 @@ fn derive_costs_apply_to_metered_hashes_and_comparisons() {
     struct Key(u64);
 
     let key = OwnedValue::from(Key(11));
-    let mut context = VMContext::with_gas_limit(18);
+    let mut context = VMContext::with_gas_limit(29);
     let mut metered = DefaultHasher::new();
     key.hash_in(&mut metered, &mut context).unwrap();
     assert_eq!(context.current_gas_usage(), 7);
     assert!(key.equals(&key.clone(), &mut context).unwrap());
-    assert_eq!(context.current_gas_usage(), 18);
+    assert_eq!(context.current_gas_usage(), 29);
+
+    let other = OwnedValue::from(Key(3));
+    for (left, right) in [(&key, &other), (&other, &key)] {
+        let mut context = VMContext::with_gas_limit(14);
+        assert!(!left.equals(right, &mut context).unwrap());
+        assert_eq!(context.current_gas_usage(), 14);
+    }
 
     let mut unmetered = DefaultHasher::new();
     std::hash::Hash::hash(&key, &mut unmetered);
@@ -114,10 +121,10 @@ fn derive_costs_apply_to_metered_hashes_and_comparisons() {
     let mut map = RuntimeMap::new();
     let value = heap.insert(PrimitiveInteger::U64(42).into());
     map.insert(key.clone(), value, &mut VMContext::with_gas_limit(7)).unwrap();
-    assert!(map.contains_key(&key, &mut VMContext::with_gas_limit(18)).unwrap());
+    assert!(map.contains_key(&key, &mut VMContext::with_gas_limit(29)).unwrap());
     assert!(matches!(
-        map.contains_key(&key, &mut VMContext::with_gas_limit(17)),
-        Err(ValueError::Gas(GasError::NotEnoughGas { limit: 17, actual: 18 }))
+        map.contains_key(&key, &mut VMContext::with_gas_limit(28)),
+        Err(ValueError::Gas(GasError::NotEnoughGas { limit: 28, actual: 29 }))
     ));
 }
 
@@ -212,9 +219,9 @@ fn derive_equality_cost_alone_enables_runtime_equality() {
     struct Local;
 
     let value = RuntimeOpaqueWrapper::local(Local);
-    let mut context = VMContext::with_gas_limit(3);
+    let mut context = VMContext::with_gas_limit(6);
     assert!(value.equals(&value.clone(), &mut context).unwrap());
-    assert_eq!(context.current_gas_usage(), 3);
+    assert_eq!(context.current_gas_usage(), 6);
     assert!(value.as_hashable().is_none());
 }
 
@@ -222,13 +229,13 @@ fn derive_equality_cost_alone_enables_runtime_equality() {
 fn nested_hashes_and_comparisons_charge_for_each_opaque_value() {
     let calls = Arc::new(Calls::default());
     let value = OwnedValue::Object(vec![key(1, &calls), key(2, &calls)]);
-    let mut context = VMContext::with_gas_limit(36);
+    let mut context = VMContext::with_gas_limit(58);
     value.hash_in(&mut DefaultHasher::new(), &mut context).unwrap();
     assert_eq!(context.current_gas_usage(), 14);
     assert!(value.equals(&value.clone(), &mut context).unwrap());
-    assert_eq!(context.current_gas_usage(), 36);
+    assert_eq!(context.current_gas_usage(), 58);
     assert_eq!(calls.hash_cost.load(Ordering::Relaxed), 2);
-    assert_eq!(calls.eq_cost.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.eq_cost.load(Ordering::Relaxed), 4);
     assert_eq!(calls.hash.load(Ordering::Relaxed), 2);
     assert_eq!(calls.eq.load(Ordering::Relaxed), 2);
 }
@@ -243,8 +250,8 @@ fn failed_prepaid_costs_stop_before_expensive_operations() {
         Err(ValueError::Gas(GasError::NotEnoughGas { .. }))
     ));
     assert!(matches!(
-        value.equals(&value.clone(), &mut VMContext::with_gas_limit(10)),
-        Err(ValueError::Gas(GasError::NotEnoughGas { .. }))
+        value.equals(&value.clone(), &mut VMContext::with_gas_limit(21)),
+        Err(ValueError::Gas(GasError::NotEnoughGas { limit: 21, actual: 22 }))
     ));
     assert_eq!(calls.hash.load(Ordering::Relaxed), 0);
     assert_eq!(calls.eq.load(Ordering::Relaxed), 0);
@@ -286,13 +293,13 @@ fn runtime_map_meters_every_collision_and_reuses_hashes() {
     assert_eq!(calls.hash.load(Ordering::Relaxed), 16);
     assert_eq!(calls.eq.load(Ordering::Relaxed), 16 * 15 / 2);
     assert_eq!(calls.hash_cost.load(Ordering::Relaxed), 16);
-    assert_eq!(calls.eq_cost.load(Ordering::Relaxed), 16 * 15 / 2);
+    assert_eq!(calls.eq_cost.load(Ordering::Relaxed), 16 * 15);
     let before = context.current_gas_usage();
     assert!(!map.contains_key(&key(100, &calls), &mut context).unwrap());
-    assert_eq!(context.current_gas_usage() - before, 7 + 16 * 11);
+    assert_eq!(context.current_gas_usage() - before, 7 + 16 * 2 * 11);
     assert_eq!(calls.hash.load(Ordering::Relaxed), 17);
     assert_eq!(
-        calls.eq.load(Ordering::Relaxed),
+        calls.eq.load(Ordering::Relaxed) * 2,
         calls.eq_cost.load(Ordering::Relaxed)
     );
 
@@ -323,7 +330,7 @@ fn exhausted_map_operations_do_not_mutate_or_execute_unpaid_comparisons() {
         .unwrap();
     for operation in 0..5 {
         let before_eq = calls.eq.load(Ordering::Relaxed);
-        let mut context = VMContext::with_gas_limit(17); // hashing fits, equality does not
+        let mut context = VMContext::with_gas_limit(28);
         let result = match operation {
             0 => map
                 .insert(key(2, &calls), replacement.clone(), &mut context)
@@ -337,9 +344,9 @@ fn exhausted_map_operations_do_not_mutate_or_execute_unpaid_comparisons() {
         };
         assert!(matches!(
             result,
-            Err(ValueError::Gas(GasError::NotEnoughGas { .. }))
+            Err(ValueError::Gas(GasError::NotEnoughGas { limit: 28, actual: 29 }))
         ));
-        assert_eq!(context.current_gas_usage(), 17);
+        assert_eq!(context.current_gas_usage(), 28);
         assert_eq!(calls.eq.load(Ordering::Relaxed), before_eq);
         assert_eq!(map.len(), 1);
         assert_eq!(map.values().next(), Some(&original));
@@ -398,7 +405,7 @@ fn execution_conversions_meter_every_rebuilt_map() {
     let value = RuntimeValue::Map(Box::new(
         RuntimeMap::from_entries(entries, &mut VMContext::default()).unwrap(),
     ));
-    let expected = 3 * 7 + 3 * 11;
+    let expected = 3 * 7 + 3 * 2 * 11;
     let mut context = VMContext::with_gas_limit(expected);
     let before = (
         calls.hash.load(Ordering::Relaxed),
@@ -448,10 +455,10 @@ fn local_opaque_equality_prepays_without_exporting() {
     ))));
     let nested = RuntimeValue::Object(vec![value]);
     assert!(nested
-        .equals(&nested, &heap, &mut VMContext::with_gas_limit(13))
+        .equals(&nested, &heap, &mut VMContext::with_gas_limit(26))
         .unwrap());
     assert!(matches!(
-        nested.equals(&nested, &heap, &mut VMContext::with_gas_limit(12)),
+        nested.equals(&nested, &heap, &mut VMContext::with_gas_limit(25)),
         Err(ValueError::Gas(GasError::NotEnoughGas { .. }))
     ));
     assert!(matches!(

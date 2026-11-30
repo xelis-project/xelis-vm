@@ -386,7 +386,8 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
 /// - `hash_cost = expression`: enable hashing and charge the given `u64` gas
 ///   before each metered hash.
 /// - `eq_cost = expression`: enable equality and charge the given `u64` gas
-///   before each metered comparison, including map collisions.
+///   for this operand before each metered comparison, including map collisions.
+///   The VM charges both operands before running the comparison.
 ///   Both expressions can refer to `self` and the execution `context`.
 ///   The macro implements the corresponding `OpaqueValue::pre_hash_cost`
 ///   and `OpaqueValue::pre_eq_cost` hooks.
