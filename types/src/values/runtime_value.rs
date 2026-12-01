@@ -12,7 +12,6 @@ use super::{
 };
 use crate::{
     opaque::OpaqueWrapper,
-    GasMapKey,
     VMContext,
     Heap,
     Opaque,

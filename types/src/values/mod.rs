@@ -129,7 +129,7 @@ impl Default for Primitive {
 }
 
 impl GasMapKey for Primitive {
-    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+    fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
             Self::Integer(PrimitiveInteger::U256(_)) => context.increase_gas_usage(U256::HASH_GAS_COST)?,
             Self::Range(range) if matches!(range.as_ref(), PrimitiveRange::U256(_)) => {
@@ -138,11 +138,27 @@ impl GasMapKey for Primitive {
             _ => {}
         }
 
-        self.hash(state);
         Ok(())
     }
 
-    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+    fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        match self {
+            Self::Integer(PrimitiveInteger::U256(value)) => value.pre_eq_cost(context)?,
+            Self::Range(range) => {
+                if let PrimitiveRange::U256(range) = range.as_ref() {
+                    range.start.pre_eq_cost(context)?;
+                    range.end.pre_eq_cost(context)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Primitive {
+    /// Compare values with the VM meter, stopping at the first mismatch.
+    pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
             (
                 Self::Integer(PrimitiveInteger::U256(left)),
@@ -157,9 +173,7 @@ impl GasMapKey for Primitive {
             _ => Ok(self == other),
         }
     }
-}
 
-impl Primitive {
     pub fn as_integer(&self) -> Result<&PrimitiveInteger, ValueError> {
         match self {
             Self::Integer(value) => Ok(value),

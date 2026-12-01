@@ -1827,13 +1827,13 @@ fn test_dynamic_operations_charge_vm_gas_and_propagate_exhaustion() {
     }
 
     // Compare each program to the identical bytecode with zero-cost adapters.
-    // All execution paths prepay immediately before each dynamic operation.
-    for (operation, hashes, comparisons) in [
-        ("let values: CapabilityValue[] = [value, value]; assert(values.contains(value));", 0, 1),
-        ("let values: CapabilityValue[][] = [[value]]; assert(values.contains([value]));", 0, 1),
-        ("let values: CapabilityValue[] = [value, value]; assert(values.index_of(value).unwrap() == 0u32);", 0, 1),
-        ("assert(value == value);", 0, 1),
-        ("assert(!(value != value));", 0, 1),
+    // Each map hash corresponds to one query-key equality charge.
+    for (operation, hashes, other_eq_charges) in [
+        ("let values: CapabilityValue[] = [value, value]; assert(values.contains(value));", 0, 2),
+        ("let values: CapabilityValue[][] = [[value]]; assert(values.contains([value]));", 0, 2),
+        ("let values: CapabilityValue[] = [value, value]; assert(values.index_of(value).unwrap() == 0u32);", 0, 2),
+        ("assert(value == value);", 0, 2),
+        ("assert(!(value != value));", 0, 2),
         ("let map: map<CapabilityValue, u64> = { value: 1u64 };", 1, 0),
         ("let map: map<CapabilityValue[], u64> = { [value]: 1u64 }; assert(map.get([value]).unwrap() == 1u64);", 2, 1),
         ("let map: map<CapabilityValue, u64> = {}; map.insert(value, 1u64); assert(map.contains_key(value));", 2, 1),
@@ -1841,14 +1841,14 @@ fn test_dynamic_operations_charge_vm_gas_and_propagate_exhaustion() {
         ("let map: map<CapabilityValue, u64> = { value: 1u64 }; assert(map.get(value).unwrap() == 1u64);", 2, 1),
         ("let map: map<CapabilityValue, u64> = { value: 1u64 }; assert(map.shift_remove(value).unwrap() == 1u64);", 2, 1),
         ("let map: map<CapabilityValue, u64> = { value: 1u64 }; assert(map.swap_remove(value).unwrap() == 1u64);", 2, 1),
-        ("let a: map<CapabilityValue, CapabilityValue> = { value: value }; let b: map<CapabilityValue, CapabilityValue> = { value: value }; assert(a == b);", 2, 2),
+        ("let a: map<CapabilityValue, CapabilityValue> = { value: value }; let b: map<CapabilityValue, CapabilityValue> = { value: value }; assert(a == b);", 2, 4),
     ] {
         let code = |hash_cost, eq_cost| format!("entry main() {{ let value: CapabilityValue = charged({hash_cost}u64, {eq_cost}u64); {operation} return 0 }}");
         let (baseline, baseline_gas) = execute(&code(0, 0), u64::MAX);
         baseline.unwrap();
         let (result, gas) = execute(&code(7, 11), u64::MAX);
         result.unwrap();
-        assert_eq!(gas - baseline_gas, hashes * 7 + comparisons * 2 * 11, "{operation}");
+        assert_eq!(gas - baseline_gas, hashes * 7 + (hashes + other_eq_charges) * 11, "{operation}");
 
         // The ordinary execution fits comfortably; the opaque operation itself
         // exceeds the remaining budget and must surface the VM gas error.

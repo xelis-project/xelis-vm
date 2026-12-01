@@ -314,7 +314,8 @@ pub trait OpaqueValue: AsAny + DynType + JSONHelper + Debug {
         Ok(())
     }
 
-    /// Prepay this operand's share of a metered comparison, including map collisions.
+    /// Charge this operand's share of a metered comparison. A map operation
+    /// charges the query before probing and an equal stored key after probing.
     /// The default adds no charge.
     fn pre_eq_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         Ok(())
@@ -451,12 +452,20 @@ impl OpaqueWrapper {
         opaque_equals(self.inner(), other.inner(), context)
     }
 
+    pub(crate) fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        self.inner.pre_eq_cost(context)
+    }
+
+    pub(crate) fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        self.inner.pre_hash_cost(context)
+    }
+
     /// VM hashing, with the same type tags as the portable host Hash adapter.
     pub fn hash_in(&self, state: &mut dyn Hasher, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         let hashable = self.as_hashable()
             .ok_or(ValueError::HashingNotSupported)?;
 
-        self.inner.pre_hash_cost(context)?;
+        self.pre_hash_cost(context)?;
         self.get_type_id().hash(&mut &mut *state);
         self.inner.get_type().hash(&mut &mut *state);
         hashable.dyn_hash(state);
@@ -521,7 +530,13 @@ impl OpaqueWrapper {
     /// Whether the value can be used as a map key (hashing and equality required).
     #[inline]
     pub fn is_hashable(&self) -> bool {
-        self.as_hashable().is_some() && self.as_eq().is_some()
+        self.as_hashable().is_some() && self.is_equatable()
+    }
+
+    /// Whether the value can be used for comparison (equality required).
+    #[inline]
+    pub fn is_equatable(&self) -> bool {
+        self.as_eq().is_some()
     }
 
     #[inline]

@@ -147,9 +147,63 @@ impl Hash for OwnedValue {
 }
 
 impl GasMapKey for OwnedValue {
+    fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        match self {
+            Self::Primitive(value) => return value.pre_eq_cost(context),
+            Self::Bytes(_) => return Ok(()),
+            Self::Opaque(value) => return value.pre_eq_cost(context),
+            _ => {}
+        }
+
+        // Map key validation excludes maps nested in a key.
+        let mut work = vec![self];
+        while let Some(value) = work.pop() {
+            match value {
+                Self::Primitive(value) => value.pre_eq_cost(context)?,
+                Self::Opaque(value) => {
+                    if !value.is_equatable() {
+                        return Err(ValueError::EqualityNotSupported);
+                    }
+
+                    value.pre_eq_cost(context)?
+                }
+                Self::Object(values) => work.extend(values.iter().rev()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        match self {
+            Self::Primitive(value) => return value.pre_hash_cost(context),
+            Self::Bytes(_) => return Ok(()),
+            _ => {}
+        }
+
+        let mut work = vec![self];
+        while let Some(value) = work.pop() {
+            match value {
+                Self::Primitive(value) => value.pre_hash_cost(context)?,
+                Self::Bytes(_) => {}
+                Self::Opaque(value) => {
+                    if !value.is_hashable() {
+                        return Err(ValueError::HashingNotSupported);
+                    }
+                    value.pre_hash_cost(context)?;
+                }
+                Self::Object(values) => work.extend(values.iter().rev()),
+                Self::Map(_) => return Err(ValueError::InvalidMapKey),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OwnedValue {
     /// Compare portable data during execution, metering comparisons as needed.
     /// Charge only comparisons that are reached, preserving early returns.
-    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+    pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
             (Self::Primitive(a), Self::Primitive(b)) => return a.equals(b, context),
             (Self::Bytes(a), Self::Bytes(b)) => return Ok(a == b),
@@ -183,46 +237,13 @@ impl GasMapKey for OwnedValue {
         Ok(true)
     }
 
-    /// Hash a VM key, charging each metered operation as it is reached.
-    /// Type tags and traversal order match the portable host Hash adapter.
-    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
-        match self {
-            Self::Primitive(value) => return value.hash_in(state, context),
-            Self::Bytes(value) => {
-                12u8.hash(state);
-                value.hash(state);
-                return Ok(());
-            }
-            _ => {}
-        }
-        let mut work = vec![self];
-        while let Some(value) = work.pop() {
-            match value {
-                Self::Primitive(value) => value.hash_in(state, context)?,
-                Self::Bytes(value) => {
-                    12u8.hash(state);
-                    value.hash(state);
-                }
-                Self::Opaque(value) => {
-                    if !value.is_hashable() {
-                        return Err(ValueError::InvalidMapKey);
-                    }
-
-                    10u8.hash(state);
-                    value.hash_in(state, context)?;
-                }
-                Self::Object(values) => {
-                    11u8.hash(state);
-                    work.extend(values.iter().rev());
-                }
-                Self::Map(_) => return Err(ValueError::InvalidMapKey),
-            }
-        }
+    /// Validate and charge a map key before hashing it with the host adapter.
+    pub fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        self.pre_hash_cost(context)?;
+        self.hash(state);
         Ok(())
     }
-}
 
-impl OwnedValue {
     fn take_map(results: &mut Vec<Self>, len: usize) -> IndexMap<Self, Self> {
         let mut entries = results.drain(results.len() - len * 2..);
         (0..len).map(|_| {

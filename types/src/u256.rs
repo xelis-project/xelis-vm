@@ -1,7 +1,6 @@
 use core::fmt;
 use std::{
     cmp::Ordering,
-    hash::{Hash, Hasher},
     ops::*,
     str::FromStr
 };
@@ -16,14 +15,19 @@ use crate::{GasMapKey, VMContext, ValueError};
 pub struct U256([u64; 4]);
 
 impl GasMapKey for U256 {
-    fn hash_in<H: Hasher>(&self, state: &mut H, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
-        context.increase_gas_usage(Self::HASH_GAS_COST)?;
-        self.hash(state);
-        Ok(())
+    fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        context.increase_gas_usage(Self::HASH_GAS_COST).map_err(ValueError::from)
     }
 
-    fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
-        context.increase_gas_usage(Self::EQ_GAS_COST)?;
+    fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        context.increase_gas_usage(Self::EQ_GAS_COST).map_err(ValueError::from)
+    }
+}
+
+impl U256 {
+    /// Compare integers after charging the VM equality cost.
+    pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
+        self.pre_eq_cost(context)?;
         Ok(self == other)
     }
 }

@@ -18,19 +18,17 @@ use indexmap::{
 
 use crate::{VMContext, ValueError};
 
-/// A key that can hash and compare itself with the execution context.
-/// Successful operations must agree with `Hash` and `Eq`.
-/// The default implementations use those traits without charging gas.
+/// Gas hooks for keys that use ordinary `Hash` and `Eq`.
 pub trait GasMapKey: Hash + Eq {
-    /// Hash this key, charging any gas due before the work it covers.
-    fn hash_in<H: Hasher>(&self, state: &mut H, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
-        self.hash(state);
+    /// Validate the key and charge its hash cost before hashing.
+    fn pre_hash_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         Ok(())
     }
 
-    /// Compare two keys, charging any gas due before the work it covers.
-    fn equals(&self, other: &Self, _: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
-        Ok(self == other)
+    /// Charge this key's share of equality. The query always pays, and an
+    /// equal stored key pays after the lookup finds it.
+    fn pre_eq_cost(&self, _: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
+        Ok(())
     }
 }
 
@@ -42,7 +40,7 @@ pub struct GasMap<K, V> {
     entries: IndexMap<K, V>,
 }
 
-/// Compute and meter the query hash once.
+/// Charge the query's hash and equality costs, then compute its hash once.
 /// Raw-entry lookups and insertions reuse this hash rather than computing it again.
 #[inline]
 fn key_hash<K: GasMapKey, V>(
@@ -50,33 +48,15 @@ fn key_hash<K: GasMapKey, V>(
     key: &K,
     context: &mut VMContext<'_, '_>,
 ) -> Result<u64, ValueError> {
+    key.pre_hash_cost(context)?;
+    key.pre_eq_cost(context)?;
     let mut state = map.hasher().build_hasher();
-    key.hash_in(&mut state, context)?;
+    key.hash(&mut state);
 
     Ok(state.finish())
 }
 
-/// Adapt fallible metered equality to IndexMap's boolean match predicate.
-/// Returning true on error stops probing immediately; callers must propagate
-/// the captured error before reading or modifying the returned entry.
-#[inline]
-fn compare_key<K: GasMapKey>(
-    key: &K,
-    candidate: &K,
-    context: &mut VMContext<'_, '_>,
-    error: &mut Option<ValueError>,
-) -> bool {
-    match key.equals(candidate, context) {
-        Ok(equal) => equal,
-        Err(err) => {
-            *error = Some(err);
-            true
-        }
-    }
-}
-
-/// Probe using a hash whose computation has already been paid for.
-/// Each candidate comparison charges equality through `compare_key`.
+/// Probe with ordinary equality and charge the stored key on a match.
 #[inline]
 fn entry<'a, K: GasMapKey, V>(
     map: &'a mut IndexMap<K, V>,
@@ -84,15 +64,10 @@ fn entry<'a, K: GasMapKey, V>(
     hash: u64,
     context: &mut VMContext<'_, '_>,
 ) -> Result<RawEntryMut<'a, K, V, RandomState>, ValueError> {
-    let mut error = None;
-    let entry = map.raw_entry_mut_v1().from_hash(hash, |candidate| {
-        compare_key(key, candidate, context, &mut error)
-    });
-
-    if let Some(error) = error {
-        return Err(error);
+    let entry = map.raw_entry_mut_v1().from_hash(hash, |candidate| key == candidate);
+    if let RawEntryMut::Occupied(entry) = &entry {
+        entry.key().pre_eq_cost(context)?;
     }
-
     Ok(entry)
 }
 
@@ -127,20 +102,15 @@ impl<K: GasMapKey, V> GasMap<K, V> {
         }
     }
 
-    /// Hash the query once and meter each candidate comparison until it matches.
+    /// Charge the query, then charge the stored key if it matches.
     #[inline]
     pub fn get<'a>(&'a self, key: &K, context: &mut VMContext<'_, '_>) -> Result<Option<&'a V>, ValueError> {
         let hash = key_hash(&self.entries, key, context)?;
-        let mut error = None;
-        let found = self.entries.raw_entry_v1().from_hash(hash, |candidate| {
-            compare_key(key, candidate, context, &mut error)
-        });
-
-        if let Some(error) = error {
-            return Err(error);
-        }
-
-        Ok(found.map(|(_, value)| value))
+        let Some((candidate, value)) = self.entries.raw_entry_v1().from_hash(hash, |candidate| key == candidate) else {
+            return Ok(None);
+        };
+        candidate.pre_eq_cost(context)?;
+        Ok(Some(value))
     }
 
     #[inline]
@@ -148,7 +118,7 @@ impl<K: GasMapKey, V> GasMap<K, V> {
         Ok(self.get(key, context)?.is_some())
     }
 
-    /// Meter an insertion or update, including every collision comparison.
+    /// Charge the query and, on update, the existing key.
     #[inline]
     pub fn insert(
         &mut self,

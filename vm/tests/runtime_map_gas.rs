@@ -114,35 +114,83 @@ fn execute(
 
 // One test keeps the operation counters isolated across VM executions.
 #[test]
-fn programs_pay_for_collisions_and_result_export() {
+fn programs_pay_for_matches_and_result_export() {
     let returning_map = "entry main() -> map<Probe, u64> { let m: map<Probe, u64> = { probe(1u64): 1u64 }; return m }";
-    for (code, hashes, comparisons) in [
-        (returning_map, 2, 0),
-        ("entry main() { let m: map<Probe, u64> = {}; m.insert(probe(1u64), 1u64); m.insert(probe(2u64), 2u64); m.insert(probe(3u64), 3u64); assert(!m.contains_key(probe(4u64))); return 0 }", 4, 6),
-        ("entry main() -> map<Probe, u64> { let m: map<Probe, u64> = { probe(1u64): 1u64, probe(2u64): 2u64, probe(3u64): 3u64 }; return m }", 6, 6),
-        ("entry main() -> map<u64, map<Probe, u64>> { let m: map<Probe, u64> = { probe(1u64): 1u64 }; let outer: map<u64, map<Probe, u64>> = { 0u64: m }; return outer }", 2, 0),
+    for (code, hashes, comparisons, matches) in [
+        (returning_map, 2, 0, 0),
+        ("entry main() { let m: map<Probe, u64> = {}; m.insert(probe(1u64), 1u64); m.insert(probe(2u64), 2u64); m.insert(probe(3u64), 3u64); assert(!m.contains_key(probe(4u64))); return 0 }", 4, 6, 0),
+        ("entry main() -> map<Probe, u64> { let m: map<Probe, u64> = { probe(1u64): 1u64, probe(2u64): 2u64, probe(3u64): 3u64 }; return m }", 6, 6, 0),
+        ("entry main() -> map<u64, map<Probe, u64>> { let m: map<Probe, u64> = { probe(1u64): 1u64 }; let outer: map<u64, map<Probe, u64>> = { 0u64: m }; return outer }", 2, 0, 0),
+        ("entry main() { let m: map<Probe, u64> = { probe(1u64): 1u64 }; assert(m.contains_key(probe(1u64))); return 0 }", 2, 1, 1),
     ] {
         let (result, baseline) = execute(code, 0, 0, u64::MAX);
         result.unwrap();
         let (result, charged) = execute(code, 7, 11, u64::MAX);
         result.unwrap();
-        assert_eq!(charged - baseline, hashes as u64 * 7 + comparisons as u64 * 2 * 11, "{code}");
+        assert_eq!(charged - baseline, hashes as u64 * 7 + (hashes + matches) as u64 * 11, "{code}");
         assert_eq!(HASH_CALLS.load(Ordering::Relaxed), hashes);
         assert_eq!(HASH_COSTS.load(Ordering::Relaxed), hashes);
         assert_eq!(EQ_CALLS.load(Ordering::Relaxed), comparisons);
-        assert_eq!(EQ_COSTS.load(Ordering::Relaxed), comparisons * 2);
+        assert_eq!(EQ_COSTS.load(Ordering::Relaxed), hashes + matches);
     }
 
     let (_, baseline) = execute(returning_map, 0, 0, u64::MAX);
     // The constructor fits. The second hash, during final export, must fail
     // before invoking the dynamic implementation rather than run unpaid.
-    let (result, used) = execute(returning_map, 7, 11, baseline + 7);
+    let (result, used) = execute(returning_map, 7, 11, baseline + 7 + 11);
     assert!(matches!(
         result,
         Err(VMError::EnvironmentError(
             EnvironmentError::NotEnoughGas { .. }
         ))
     ));
-    assert_eq!(used, baseline + 7);
+    assert_eq!(used, baseline + 7 + 11);
     assert_eq!(HASH_CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn built_in_map_gas_is_stable_across_fresh_executions() {
+    let source = "
+        entry main() {
+            let m: map<u256, u64> = {};
+            let i = 0u64;
+            while i < 100u64 {
+                m.insert(i as u256, i);
+                i += 1u64;
+            }
+            assert(m.contains_key(0u256));
+            return i
+        }
+    ";
+    let builder = EnvironmentBuilder::<()>::default();
+    let tokens = Lexer::new(source).collect::<Result<Vec<_>, _>>().unwrap();
+    let (program, _) = Parser::with(tokens.into_iter(), &builder).parse().unwrap();
+    let environment = builder.build();
+    let module = Compiler::new(&program, &environment).compile().unwrap();
+
+    const EXPECTED_GAS: u64 = 20_232;
+    for limit in [EXPECTED_GAS, EXPECTED_GAS - 1].into_iter().cycle().take(32) {
+        let mut vm = VM::default();
+        vm.append_module(ModuleMetadata {
+            module: (&module).into(),
+            environment: (&environment).into(),
+            metadata: (&()).into(),
+        })
+        .unwrap();
+        vm.invoke_entry_chunk(0).unwrap();
+        vm.context_mut().set_gas_limit(limit);
+        let result = vm.run_blocking();
+        if limit == EXPECTED_GAS {
+            assert_eq!(result.unwrap(), OwnedValue::from(100u64));
+            assert_eq!(vm.context().current_gas_usage(), EXPECTED_GAS);
+        } else {
+            assert!(matches!(
+                result,
+                Err(VMError::EnvironmentError(EnvironmentError::NotEnoughGas {
+                    limit,
+                    actual: EXPECTED_GAS,
+                })) if limit == EXPECTED_GAS - 1
+            ));
+        }
+    }
 }
