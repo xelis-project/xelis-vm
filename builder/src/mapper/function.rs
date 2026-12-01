@@ -374,3 +374,56 @@ impl<'a> FunctionMapper<'a> {
         functions
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_signatures_prefer_registration_order_after_exact_matches() {
+        let receiver = Type::U64;
+        for (first, second) in [
+            (Type::T(None), Type::T(Some(0))),
+            (Type::T(Some(0)), Type::T(None)),
+        ] {
+            let mut mapper = FunctionMapper::new();
+            let first_id = mapper
+                .register("method", Some(first), true, vec![], None, 1)
+                .unwrap();
+            mapper
+                .register("method", Some(second), true, vec![], None, 2)
+                .unwrap();
+
+            assert_eq!(
+                mapper
+                    .get_compatible("method", Some(&receiver), true, &vec![], &mut [])
+                    .unwrap(),
+                first_id
+            );
+            assert_eq!(
+                mapper
+                    .get_by_compatible_signature("method", Some(&receiver), true)
+                    .unwrap()
+                    .cost,
+                1
+            );
+
+            let exact = mapper
+                .register("method", Some(receiver.clone()), true, vec![], None, 3)
+                .unwrap();
+            assert_eq!(
+                mapper
+                    .get_compatible("method", Some(&receiver), true, &vec![], &mut [])
+                    .unwrap(),
+                exact
+            );
+            assert_eq!(
+                mapper
+                    .get_by_compatible_signature("method", Some(&receiver), true)
+                    .unwrap()
+                    .cost,
+                3
+            );
+        }
+    }
+}

@@ -3,10 +3,10 @@ mod const_function;
 
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashMap,
     fmt::Debug,
     hash::Hash,
 };
+use indexmap::IndexMap;
 use silex_types::IdentifierType;
 use crate::BuilderError;
 
@@ -21,7 +21,8 @@ pub type IdMapper<'a> = Mapper<'a, Cow<'a, str>>;
 pub struct Mapper<'a, T: Clone + Eq + Hash> {
     parent: Option<&'a Mapper<'a, T>>,
     next_id: IdentifierType,
-    mappings: HashMap<T, IdentifierType>
+    // Compatible signature lookups use registration order as the tie-breaker.
+    mappings: IndexMap<T, IdentifierType>
 }
 
 impl<'a, T: Clone + Eq + Hash + Debug> Default for Mapper<'a, T> {
@@ -36,7 +37,7 @@ impl<'a, T: Clone + Eq + Hash + Debug> Mapper<'a, T> {
         Self {
             parent: None,
             next_id: 0,
-            mappings: HashMap::new()
+            mappings: IndexMap::new()
         }
     }
 
@@ -45,7 +46,7 @@ impl<'a, T: Clone + Eq + Hash + Debug> Mapper<'a, T> {
         Self {
             next_id: parent.get_next_id(),
             parent: Some(parent),
-            mappings: HashMap::new()
+            mappings: IndexMap::new()
         }
     }
 

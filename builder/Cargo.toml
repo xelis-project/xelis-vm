@@ -15,6 +15,7 @@ paste.workspace = true
 matriochka.workspace = true
 log.workspace = true
 hex.workspace = true
+indexmap.workspace = true
 
 [dev-dependencies]
 silex-bytecode.workspace = true
