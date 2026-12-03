@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use indexmap::IndexMap;
 use schemars::Schema;
 use serde_json::json;
-use crate::{Heap, OwnedValue, Primitive, PrimitiveInteger, RuntimeValue};
+use crate::{Heap, OwnedValue, Primitive, PrimitiveInteger, RuntimeValue, ValueError};
 
 #[test]
 fn test_clone() {
@@ -18,7 +18,30 @@ fn test_drop_deep_array() {
     for _ in 0..depth {
         cell = OwnedValue::Object(vec![cell]);
     }
+    assert_eq!(cell.calculate_depth(depth).unwrap(), depth);
     drop(cell); // should not stack overflow
+}
+
+#[test]
+fn test_calculate_depth_includes_map_keys_and_opaque_children() {
+    #[derive(Debug, Clone, crate::Opaque)]
+    #[opaque(children = std::iter::once(&self.0))]
+    struct Wrapped(OwnedValue);
+
+    let key = OwnedValue::Object(vec![OwnedValue::Object(vec![1u8.into()])]);
+    let empty = OwnedValue::Object(Vec::new());
+    assert_eq!(empty.calculate_depth(0).unwrap(), 0);
+
+    let inner = OwnedValue::Map(IndexMap::from([(key, empty)]));
+    assert_eq!(inner.calculate_depth(3).unwrap(), 3);
+
+    let mut heap = unsafe { Heap::new() };
+    assert_eq!(heap.import(&inner).calculate_depth(&heap, 3).unwrap(), 3);
+
+    let value = OwnedValue::from(Wrapped(inner));
+    assert_eq!(value.calculate_depth(4).unwrap(), 4);
+    assert!(matches!(value.calculate_depth(3), Err(ValueError::MaxDepthReached)));
+    assert_eq!(heap.import(&value).calculate_depth(&heap, 4).unwrap(), 4);
 }
 
 #[test]

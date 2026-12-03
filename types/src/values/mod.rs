@@ -17,6 +17,7 @@ use serde::{
 use super::{VMContext, Type, U256};
 
 mod integer;
+mod depth;
 mod range;
 mod serde_map;
 mod error;

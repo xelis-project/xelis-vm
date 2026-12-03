@@ -697,6 +697,13 @@ impl RuntimeValue {
         self.calculate_nested_memory_usage(heap, max)
     }
 
+    /// Return the longest path from the root, counting the root as depth 0.
+    /// Includes map keys, map values, and children exposed by opaque values.
+    /// Return `ValueError::MaxDepthReached` if a path exceeds the inclusive limit.
+    pub fn calculate_depth(&self, heap: &Heap, max_depth: usize) -> Result<usize, ValueError> {
+        super::depth::calculate_depth(self.into(), Some(heap), max_depth)
+    }
+
     fn calculate_nested_memory_usage(&self, heap: &Heap, max: usize) -> Result<usize, ValueError> {
         let mut memory = 0;
         let mut work = vec![Node::Runtime(self)];
@@ -816,6 +823,24 @@ mod tests {
         let snapshot = heap.snapshot(&root).unwrap();
         assert_eq!(snapshot.as_vec().unwrap()[0].as_u64().unwrap(), 42);
         assert_eq!(snapshot.as_vec().unwrap()[1].as_u64().unwrap(), 42);
+    }
+
+    #[test]
+    fn calculate_depth_checks_shared_runtime_subtrees_at_each_depth() {
+        let depth = 1_000;
+        let mut heap = unsafe { Heap::new() };
+        let mut child = heap.insert(RuntimeValue::default());
+        for _ in 0..depth {
+            child = heap.insert(RuntimeValue::Object(vec![child]));
+        }
+        assert_eq!(heap.get(&child).calculate_depth(&heap, depth).unwrap(), depth);
+        let parent = heap.insert(RuntimeValue::Object(vec![child.clone()]));
+        let root = RuntimeValue::Object(vec![parent, child]);
+        assert_eq!(root.calculate_depth(&heap, depth + 2).unwrap(), depth + 2);
+        assert!(matches!(
+            root.calculate_depth(&heap, depth + 1),
+            Err(ValueError::MaxDepthReached)
+        ));
     }
 
     #[test]

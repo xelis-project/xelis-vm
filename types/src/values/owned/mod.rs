@@ -373,6 +373,13 @@ impl OwnedValue {
 
         Ok(memory)
     }
+
+    /// Return the longest path from the root, counting the root as depth 0.
+    /// Includes map keys, map values, and children exposed by opaque values.
+    /// Return `ValueError::MaxDepthReached` if a path exceeds the inclusive limit.
+    pub fn calculate_depth(&self, max_depth: usize) -> Result<usize, ValueError> {
+        super::depth::calculate_depth(self.into(), None, max_depth)
+    }
 }
 
 // Drains direct children of `cell` into `stack`, leaving `cell` with empty/null contents.

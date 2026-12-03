@@ -76,6 +76,13 @@ impl<'a, M> ModuleValidator<'a, M> {
         Self { module, environment, constant_max_depth: 16, constant_max_memory: 1024 * 1024 }
     }
 
+    /// Configure the maximum nesting depth for values and chunk parameter types.
+    /// The root is depth 0 and the limit is inclusive. Defaults to 16.
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.constant_max_depth = max_depth;
+        self
+    }
+
     // Walk values and opaque children before type matching or custom validation.
     pub fn verify_constant(&self, constant: &OwnedValue) -> Result<(), ValidatorError> {
         enum Node<'a> {

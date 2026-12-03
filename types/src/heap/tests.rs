@@ -245,6 +245,10 @@ fn cycles_are_freed_at_heap_drop_even_with_escaped_handles() {
     let root = heap.insert(RuntimeValue::default());
     let payload = probe(&mut heap, &drops);
     *heap.get_mut(&root) = RuntimeValue::Object(vec![root.clone(), payload]);
+    assert!(matches!(
+        heap.get(&root).calculate_depth(&heap, 16),
+        Err(crate::ValueError::MaxDepthReached)
+    ));
     assert_eq!(heap.len(), 2);
     drop(heap);
     assert_eq!(drops.load(Ordering::Relaxed), 1);

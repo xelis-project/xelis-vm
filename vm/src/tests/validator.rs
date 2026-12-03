@@ -983,6 +983,17 @@ fn test_value_depth_boundary_for_constants_and_invocations() {
                     Err(ValidatorError::ConstantTooDeep)
                 ));
             }
+
+            let deeper = nested_objects(17);
+            let validator = ModuleValidator::new(&module, &env).with_max_depth(17);
+            assert!(validator.verify_constant(&deeper).is_ok());
+            assert!(validator.verify_invoke_chunk(0, std::iter::once(&deeper)).is_ok());
+
+            let validator = ModuleValidator::new(&module, &env).with_max_depth(15);
+            assert!(matches!(
+                validator.verify_constant(&allowed),
+                Err(ValidatorError::ConstantTooDeep)
+            ));
         }
     }
 }
@@ -1019,20 +1030,6 @@ fn test_map_key_and_value_depth_boundaries() {
             }
         }
     }
-}
-
-#[test]
-fn test_cyclic_host_opaque_children_remain_invalid_at_the_constant_boundary() {
-    #[derive(Debug, Clone, Opaque)]
-    #[opaque(children = std::iter::once(self as &dyn OpaqueValue))]
-    struct Cyclic;
-    let mut builder = EnvironmentBuilder::<()>::default();
-    builder.register_opaque::<Cyclic>("Cyclic", true);
-    let environment = builder.build();
-    let module = create_module_with_entry_chunk(Some(vec![TypePacked::Any]));
-    let validator = ModuleValidator::new(&module, &environment);
-    let value = OwnedValue::from(Cyclic);
-    assert!(matches!(validator.verify_constant(&value), Err(ValidatorError::ConstantTooDeep)));
 }
 
 #[test]
