@@ -188,7 +188,7 @@ impl GasMapKey for OwnedValue {
                 Self::Bytes(_) => {}
                 Self::Opaque(value) => {
                     if !value.is_hashable() {
-                        return Err(ValueError::HashingNotSupported);
+                        return Err(ValueError::InvalidMapKey);
                     }
                     value.pre_hash_cost(context)?;
                 }
