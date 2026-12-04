@@ -59,6 +59,11 @@ impl ValuePointer {
         self == other
     }
 
+    /// Whether consuming this handle must copy its payload to preserve an alias.
+    pub fn is_shared(&self) -> bool {
+        self.slot().strong_count() != 2
+    }
+
     /// Clone the payload, retaining any shared child handles.
     #[inline]
     pub fn clone_value(&self, heap: &Heap) -> RuntimeValue {

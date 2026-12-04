@@ -79,7 +79,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return a + b
         }
     "#,
-            (323, 118, 150),
+            (653, 444, 476),
         ),
         (
             "test_iter_map_filter_chain",
@@ -93,7 +93,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return result.len() as u64
         }
     "#,
-            (957, 396, 416),
+            (1278, 396, 703),
         ),
         (
             "test_iter_fold",
@@ -104,7 +104,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return sum
         }
     "#,
-            (688, 218, 250),
+            (859, 218, 415),
         ),
         (
             "test_iter_zip",
@@ -119,7 +119,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return first[0] + first[1] + second[0] + second[1]
         }
     "#,
-            (1013, 656, 704),
+            (1980, 1580, 1628),
         ),
         (
             "test_iter_enumerate",
@@ -131,7 +131,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return idx as u64 + val
         }
     "#,
-            (352, 148, 180),
+            (937, 730, 762),
         ),
         (
             "test_iter_static_unfold_collect",
@@ -148,7 +148,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return generated[0] + generated[1] + generated[2] + generated[3] + generated[4]
         }
     "#,
-            (1543, 829, 837),
+            (1591, 829, 837),
         ),
     ];
     for (name, code, expected) in cases {

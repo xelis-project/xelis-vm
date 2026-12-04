@@ -361,7 +361,7 @@ impl<'vm, 'a: 'r, 'ty: 'a, 'r, M: 'static> Execution<'vm, 'a, 'ty, 'r, M> {
                                                 }
                                                 let instance = params.remove(0);
 
-                                                verify_instance_against_parameters(&instance, &mut params, heap)?;
+                                                detach_instance_aliases(&instance, &mut params, heap, self.context)?;
 
                                                 Some(instance)
                                             } else {

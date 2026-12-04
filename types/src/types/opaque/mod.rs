@@ -328,6 +328,12 @@ pub trait OpaqueValue: AsAny + DynType + JSONHelper + Debug {
             .and_then(DynSerializable::get_size)
     }
 
+    /// Bytes owned directly by a runtime container, excluding its VM children.
+    /// Returning a size opts the value and its children into runtime memory accounting.
+    fn runtime_memory_usage(&self) -> Option<usize> {
+        None
+    }
+
     fn display<'fmt>(&self, f: &mut Formatter<'fmt>) -> FmtResult {
         write!(f, "Opaque<{0}>", self.get_type_name())
     }

@@ -5,6 +5,7 @@ use crate::{
     PrimitiveRange,
     U256,
     ValueError,
+    VMContext,
     Opaque, OpaqueValue,
     OpaqueWrapper,
     Primitive,
@@ -197,6 +198,14 @@ impl StackValue {
     pub fn to_owned(&self, heap: &mut Heap) -> Result<Self, HeapError> {
         let value = self.as_ref(heap).clone();
         Ok(Self::Owned(heap.detach(value)?))
+    }
+
+    /// Prepay copy costs before cloning and detaching a value during VM execution.
+    pub fn to_owned_in(&self, heap: &mut Heap, context: &mut VMContext) -> Result<Self, ValueError> {
+        let bytes = self.as_ref(heap).calculate_memory_usage(heap, context.memory_left())?;
+        context.ensure_memory_available(bytes)?;
+        context.increase_gas_usage(bytes.div_ceil(REFERENCE_SIZE) as u64)?;
+        Ok(self.to_owned(heap)?)
     }
 
     /// Consume and detach the runtime graph from existing aliases.

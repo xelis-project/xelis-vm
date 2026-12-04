@@ -15,6 +15,7 @@ use crate::{
     VMContext,
     Heap,
     Opaque,
+    OpaqueChild,
     OpaqueValue,
     OwnedValue,
     RuntimeMap,
@@ -593,6 +594,7 @@ impl From<PrimitiveInteger> for RuntimeValue {
 enum Node<'a> {
     Runtime(&'a RuntimeValue),
     Owned(&'a OwnedValue),
+    Opaque(&'a dyn OpaqueValue),
 }
 
 impl RuntimeValue {
@@ -691,8 +693,10 @@ impl RuntimeValue {
         if let Self::Primitive(value) = self {
             return Ok(value.get_memory_usage());
         }
-        if matches!(self, Self::Opaque(_)) {
-            return Ok(8);
+        if let Self::Opaque(value) = self {
+            if value.inner().runtime_memory_usage().is_none() {
+                return Ok(8);
+            }
         }
         self.calculate_nested_memory_usage(heap, max)
     }
@@ -711,9 +715,26 @@ impl RuntimeValue {
             if memory > max {
                 return Err(ValueError::MaxMemoryReached(memory, max));
             }
+
             match node {
                 Node::Runtime(Self::Primitive(value)) | Node::Owned(OwnedValue::Primitive(value)) => memory += 1 + value.get_memory_usage(),
-                Node::Runtime(Self::Opaque(_)) | Node::Owned(OwnedValue::Opaque(_)) => memory += 9,
+                Node::Runtime(Self::Opaque(value)) => work.push(Node::Opaque(value.inner())),
+                Node::Owned(OwnedValue::Opaque(_)) => memory += 9,
+                Node::Opaque(value) => {
+                    if let Some(size) = value.runtime_memory_usage() {
+                        memory = memory.saturating_add(size);
+                        value.visit_children(&mut |child| {
+                            work.push(match child {
+                                OpaqueChild::Pointer(id) => Node::Runtime(id.as_ref(heap)),
+                                OpaqueChild::Value(value) => Node::Runtime(value),
+                                OpaqueChild::Owned(value) => Node::Owned(value),
+                                OpaqueChild::Opaque(value) => Node::Opaque(value),
+                            });
+                        });
+                    } else {
+                        memory += 9;
+                    }
+                }
                 Node::Runtime(Self::Bytes(value)) | Node::Owned(OwnedValue::Bytes(value)) => memory += 32 + value.len(),
                 Node::Runtime(Self::Object(children)) => {
                     memory += 32;
@@ -733,6 +754,11 @@ impl RuntimeValue {
                 }
             }
         }
+
+        if memory > max {
+            return Err(ValueError::MaxMemoryReached(memory, max));
+        }
+
         Ok(memory)
     }
 

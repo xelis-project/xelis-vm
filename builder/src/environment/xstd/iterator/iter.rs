@@ -3,7 +3,7 @@ use silex_types::RuntimeOpaqueWrapper;
 use silex_types::OpaqueWrapper;
 use std::{collections::VecDeque, fmt::{Debug, Display, Formatter, Result as FmtResult}, mem};
 
-use silex_environment::{EnvironmentError};
+use silex_environment::{EnvironmentError, VMContext};
 use silex_types::{
     PrimitiveInteger,
     Opaque,
@@ -35,8 +35,7 @@ pub enum BaseSource {
 ///
 /// Steps are applied in order from front (first applied) to back (last applied)
 /// relative to the items produced by the `source`.
-/// All adapter logic that used to be recursive `Box<XIterator>` nesting is now
-/// a flat `VecDeque<PipeStep>`, making `Clone` and `Drop` trivial.
+/// Chain and Zip steps own a separate iterator. Other steps are stored inline.
 #[derive(Debug, Clone)]
 pub enum PipeStep {
     /// Apply `closure` to every item (requires VM callback).
@@ -63,21 +62,54 @@ pub enum PipeStep {
     Rev,
 }
 
-/// Maximum number of pipe steps an iterator can have.
-/// Prevents abuse from scripts building extremely long adapter chains
+/// Maximum total number of pipe steps, including nested Chain and Zip steps.
 pub const MAX_PIPE_STEPS: usize = 128;
+
+// Fixed VM accounting costs keep gas independent of the host allocator and ABI.
+pub(crate) const BUFFER_ITEM_BYTES: usize = 16;
+pub(crate) const PAIR_ALLOCATION: usize = 128;
+pub(crate) const SLOT_ALLOCATION: usize = 64;
+const FRAME_ALLOCATION: usize = 256;
+const ITERATOR_BYTES: usize = 96;
+const PIPE_STEP_BYTES: usize = 128;
+
+// The counter follows one traversal, including allocations across callbacks.
+pub(crate) fn reserve_allocation(
+    context: &mut VMContext,
+    allocated: &mut usize,
+    count: usize,
+    size: usize,
+) -> Result<(), EnvironmentError> {
+    let bytes = count.checked_mul(size)
+        .and_then(|bytes| allocated.checked_add(bytes))
+        .ok_or(EnvironmentError::OutOfMemory)?;
+    context.ensure_memory_available(bytes)?;
+    context.increase_gas_usage(count as u64)?;
+    *allocated = bytes;
+    Ok(())
+}
+
+pub(crate) fn reserve_value_copy(
+    context: &mut VMContext,
+    allocated: &mut usize,
+    value: &RuntimeValue,
+    heap: &Heap,
+) -> Result<(), EnvironmentError> {
+    context.ensure_memory_available(*allocated)?;
+    let size = value.calculate_memory_usage(heap, context.memory_left() - *allocated)?;
+    reserve_allocation(context, allocated, size.div_ceil(8), 8)
+}
 
 /// Flat lazy iterator.
 ///
 /// `source` is the leaf generator; `pipe` is the ordered list of adapter steps.
-/// All adapter functions (map, filter, skip, take, …) simply push a `PipeStep`
-/// onto `pipe` — O(1), no allocation of `Box<XIterator>`.
+/// Adapters append to `pipe` after checking the total number of steps in the tree.
 ///
 /// Ordinary `Clone` preserves shared payload pointers. Opaque ownership
 /// conversion uses the heap walker to detach those payloads independently.
 /// Clone and Drop drain nested iterators iteratively.
 #[derive(Default, Opaque)]
-#[opaque(runtime, name = "Iterator", display, children = self.children(), children_mut = self.visit_runtime_children(visitor), deep_clone_in = {
+#[opaque(runtime, name = "Iterator", display, runtime_memory = self.shallow_memory_usage(), children = self.children(), children_mut = self.visit_runtime_children(visitor), deep_clone_in = {
     let value = heap.detach(RuntimeValue::Opaque(RuntimeOpaqueWrapper::local(self.clone())))?;
     value.into_opaque_type::<Self>().map_err(|_| HeapError::InvalidChildren)?
 })]
@@ -105,6 +137,21 @@ impl Display for XIterator {
 }
 
 impl XIterator {
+    fn shallow_memory_usage(&self) -> usize {
+        let source_items = match &self.source {
+            BaseSource::Dequeue(items) => items.len(),
+            _ => 0,
+        };
+        let buffered_items = self.pipe.iter().filter_map(|step| match step {
+            PipeStep::Flatten(items) => Some(items.len()),
+            _ => None,
+        }).fold(source_items, usize::saturating_add);
+
+        ITERATOR_BYTES
+            .saturating_add(self.pipe.len().saturating_mul(PIPE_STEP_BYTES))
+            .saturating_add(buffered_items.saturating_mul(BUFFER_ITEM_BYTES))
+    }
+
     fn children(&self) -> impl Iterator<Item = OpaqueChild<'_>> {
         let items = match &self.source {
             BaseSource::Dequeue(items) => Some(items),
@@ -184,13 +231,29 @@ impl XIterator {
         Self { source: BaseSource::Empty, pipe: VecDeque::new() }
     }
 
-    /// Push a pipe step, enforcing the maximum pipeline depth.
+    /// Push a pipe step, enforcing the limit across the entire iterator tree.
     #[inline]
     pub(crate) fn push_step(&mut self, step: PipeStep) -> Result<(), EnvironmentError> {
-        if self.pipe.len() >= MAX_PIPE_STEPS {
-            return Err(EnvironmentError::Static("iterator pipeline too deep"));
+        let mut steps_left = MAX_PIPE_STEPS - 1;
+        self.check_step_budget(&mut steps_left)?;
+        if let PipeStep::Chain(child) | PipeStep::Zip(child) = &step {
+            child.check_step_budget(&mut steps_left)?;
         }
         self.pipe.push_back(step);
+        Ok(())
+    }
+
+    fn check_step_budget(&self, steps_left: &mut usize) -> Result<(), EnvironmentError> {
+        let mut pending = vec![self];
+        while let Some(iter) = pending.pop() {
+            *steps_left = steps_left.checked_sub(iter.pipe.len())
+                .ok_or(EnvironmentError::Static("iterator pipeline has too many steps"))?;
+            for step in &iter.pipe {
+                if let PipeStep::Chain(child) | PipeStep::Zip(child) = step {
+                    pending.push(child);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -227,6 +290,15 @@ impl XIterator {
     ///
     /// Mutates `self` in-place. Returns `Err` if any step requires a callback.
     pub fn next_sync(&mut self, heap: &mut Heap) -> Result<Option<ValuePointer>, EnvironmentError> {
+        self.next_sync_metered(heap, &mut VMContext::default(), &mut 0)
+    }
+
+    pub(crate) fn next_sync_metered(
+        &mut self,
+        heap: &mut Heap,
+        context: &mut VMContext,
+        allocated: &mut usize,
+    ) -> Result<Option<ValuePointer>, EnvironmentError> {
         enum ResumeKind {
             Chain,
             ZipRight(ValuePointer),
@@ -242,12 +314,19 @@ impl XIterator {
             Yield(Option<ValuePointer>),
         }
 
-        fn advance(iter: &mut XIterator, mut resume: Option<(usize, Option<ValuePointer>)>, heap: &mut Heap) -> Result<Step, EnvironmentError> {
+        fn advance(
+            iter: &mut XIterator,
+            mut resume: Option<(usize, Option<ValuePointer>)>,
+            heap: &mut Heap,
+            context: &mut VMContext,
+            allocated: &mut usize,
+        ) -> Result<Step, EnvironmentError> {
             // Process this iterator level until it produces a result.
             'outer: loop {
                 let (mut pipe_idx, mut current) = if let Some(r) = resume.take() {
                     r
                 } else {
+                    context.increase_gas_usage(1)?;
                     // Pull one item from the source.
                     let item = match &mut iter.source {
                         BaseSource::Dequeue(d) => d.pop_front(),
@@ -261,6 +340,7 @@ impl XIterator {
 
                 // Walk the pipe, transforming / filtering items.
                 while pipe_idx < iter.pipe.len() {
+                    context.increase_gas_usage(1)?;
                     // Handle Flatten with pending inner elements *before* the main match.
                     let pending_front = if let PipeStep::Flatten(p) = &mut iter.pipe[pipe_idx] {
                         p.pop_front()
@@ -310,7 +390,9 @@ impl XIterator {
                         PipeStep::Enumerate(counter) => {
                             if let Some(item) = current.take() {
                                 let idx = *counter;
-                                *counter += 1;
+                                *counter = counter.checked_add(1)
+                                    .ok_or(EnvironmentError::Static("iterator index overflow"))?;
+                                reserve_allocation(context, allocated, 1, PAIR_ALLOCATION)?;
                                 let pair = RuntimeValue::Object(vec![
                                     heap.insert(Primitive::Integer(PrimitiveInteger::U32(idx)).into()),
                                     item,
@@ -320,6 +402,7 @@ impl XIterator {
                         }
                         PipeStep::Chain(next_iter) => {
                             if current.is_none() {
+                                reserve_allocation(context, allocated, 1, FRAME_ALLOCATION)?;
                                 let child = mem::take(&mut **next_iter);
                                 return Ok(Step::Descend { child, pipe_idx, kind: ResumeKind::Chain });
                             }
@@ -330,6 +413,7 @@ impl XIterator {
                                     // Left exhausted → zip produces None.
                                 }
                                 Some(l) => {
+                                    reserve_allocation(context, allocated, 1, FRAME_ALLOCATION)?;
                                     let child = mem::take(&mut **right);
                                     return Ok(Step::Descend { child, pipe_idx, kind: ResumeKind::ZipRight(l) });
                                 }
@@ -338,6 +422,9 @@ impl XIterator {
                         PipeStep::Flatten(pending) => {
                             // pending is empty here (non-empty case handled above).
                             if let Some(ptr) = current.take() {
+                                if ptr.is_shared() {
+                                    reserve_value_copy(context, allocated, ptr.as_ref(heap), heap)?;
+                                }
                                 match heap.take(ptr) {
                                     RuntimeValue::Object(elements) => {
                                         *pending = elements.into();
@@ -351,6 +438,7 @@ impl XIterator {
                                         // on it doesn't alias the outer iterator.
                                         let inner = w.into_inner::<XIterator>()
                                             .map_err(|_| EnvironmentError::Static("flatten: expected array or Iterator"))?;
+                                        reserve_allocation(context, allocated, 1, FRAME_ALLOCATION)?;
                                         pending.clear();
                                         return Ok(Step::Descend { child: inner, pipe_idx, kind: ResumeKind::Flatten });
                                     }
@@ -386,12 +474,15 @@ impl XIterator {
         let mut resume = None;
         let result = (|| {
             loop {
-                match advance(&mut current, resume.take(), heap)? {
+                match advance(&mut current, resume.take(), heap, context, allocated)? {
                     Step::Descend { child, pipe_idx, kind } => {
                         let parent = mem::replace(&mut current, child);
                         stack.push(Frame { iter: parent, pipe_idx, kind });
                     }
                     Step::Yield(result) => {
+                        if result.is_some() && stack.last().is_some_and(|frame| matches!(frame.kind, ResumeKind::Flatten)) {
+                            reserve_allocation(context, allocated, 1, BUFFER_ITEM_BYTES)?;
+                        }
                         let Some(mut frame) = stack.pop() else {
                             return Ok(result);
                         };
@@ -405,7 +496,10 @@ impl XIterator {
                                 restore_child(&mut frame.iter, frame.pipe_idx, &mut current);
                                 current = frame.iter;
                                 let result = match result {
-                                    Some(right) => Some(heap.insert(RuntimeValue::Object(vec![left, right]))),
+                                    Some(right) => {
+                                        reserve_allocation(context, allocated, 1, PAIR_ALLOCATION)?;
+                                        Some(heap.insert(RuntimeValue::Object(vec![left, right])))
+                                    }
                                     None => None,
                                 };
                                 resume = Some((frame.pipe_idx + 1, result));
@@ -453,7 +547,6 @@ pub(crate) fn wrap_iter(iter: XIterator) -> StackValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use silex_environment::VMContext;
     fn retains_id(root: &RuntimeValue, expected: &ValuePointer, heap: &Heap) -> bool {
         let mut work = vec![OpaqueChild::Value(root)];
         while let Some(child) = work.pop() {
@@ -479,6 +572,50 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn combined_pipe_budget_counts_all_child_steps() {
+        let half_pipe = || {
+            let mut iter = XIterator::empty();
+            for _ in 0..MAX_PIPE_STEPS / 2 {
+                iter.push_step(PipeStep::Skip(1)).unwrap();
+            }
+            iter
+        };
+        let mut iter = half_pipe();
+        assert!(iter.push_step(PipeStep::Chain(Box::new(half_pipe()))).is_err());
+        assert_eq!(iter.pipe.len(), MAX_PIPE_STEPS / 2);
+
+        let mut child = half_pipe();
+        child.pipe.pop_back();
+        iter.push_step(PipeStep::Zip(Box::new(child))).unwrap();
+        assert!(iter.push_step(PipeStep::Take(1)).is_err());
+    }
+
+    #[test]
+    fn memory_usage_includes_iterator_children_and_buffers() {
+        let mut heap = unsafe { Heap::new() };
+        let child = XIterator::once(RuntimeValue::Bytes(vec![0; 128]), &mut heap).unwrap();
+        let mut iter = XIterator::empty();
+        iter.push_step(PipeStep::Chain(Box::new(child))).unwrap();
+        let wrapped = RuntimeValue::Opaque(RuntimeOpaqueWrapper::local(iter));
+        let size = wrapped.calculate_memory_usage(&heap, usize::MAX).unwrap();
+        assert!(size > 128);
+        assert!(wrapped.calculate_memory_usage(&heap, size - 1).is_err());
+    }
+
+    #[test]
+    fn sync_skip_stops_at_the_gas_limit() {
+        let mut heap = unsafe { Heap::new() };
+        let mut context = VMContext::with_gas_limit(4);
+        let items = (0..4).map(|i| heap.insert(PrimitiveInteger::U32(i).into())).collect();
+        let mut iter = XIterator::from_dequeue(items);
+        iter.push_step(PipeStep::Skip(3)).unwrap();
+        assert!(matches!(
+            iter.next_sync_metered(&mut heap, &mut context, &mut 0),
+            Err(EnvironmentError::NotEnoughGas { .. })
+        ));
     }
 
 

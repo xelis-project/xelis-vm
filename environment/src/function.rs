@@ -324,7 +324,7 @@ impl<M> NativeFunction<M> {
 
                 let mut instance = if self.is_on_instance() {
                     let instance = parameters.remove(0);
-                    verify_instance_against_parameters(&instance, parameters.as_mut_slice(), heap)?;
+                    detach_instance_aliases(&instance, parameters.as_mut_slice(), heap, context)?;
                     Some(instance)
                 } else { None };
                 // Arguments must be released before the instance, including on errors.
@@ -334,7 +334,7 @@ impl<M> NativeFunction<M> {
             FunctionHandler::Sync(handler) => {
                 let instance = if self.is_on_instance() {
                     let instance = parameters.remove(0);
-                    verify_instance_against_parameters(&instance, parameters.as_mut_slice(), heap)?;
+                    detach_instance_aliases(&instance, parameters.as_mut_slice(), heap, context)?;
                     Some(instance)
                 } else {
                     None
@@ -402,15 +402,10 @@ impl<'ty, M> Debug for NativeFunction<M> {
 // Verify that the instance is not duplicated in the parameters
 // Preserve the existing argument detachment semantics. Heap borrowing itself
 // enforces Rust reference exclusivity.
-pub fn verify_instance_against_parameters(instance: &StackValue, parameters: &mut [StackValue], heap: &mut Heap) -> Result<(), EnvironmentError> {
-    if !instance.is_owned() {
-        // Check if the instance is duplicated in the parameters
-        let instance_ptr = instance.id();
-        for param in parameters.iter_mut() {
-            if param.id() == instance_ptr {
-                let owned = param.to_owned(heap)?;
-                *param = owned;
-            }
+pub fn detach_instance_aliases(instance: &StackValue, parameters: &mut [StackValue], heap: &mut Heap, context: &mut VMContext) -> Result<(), EnvironmentError> {
+    if let Some(instance_ptr) = instance.id() {
+        for param in parameters.iter_mut().filter(|param| param.id() == Some(instance_ptr)) {
+            *param = param.to_owned_in(heap, context)?;
         }
     }
 
@@ -452,6 +447,55 @@ pub fn verify_parameters(parameters: &mut [StackValue], heap: &mut Heap) -> Resu
 mod tests {
     use super::*;
     use silex_types::{Primitive, PrimitiveInteger};
+
+    #[test]
+    fn alias_copy_charges_nested_value_size_before_cloning() {
+        use silex_types::{Opaque, RuntimeOpaqueWrapper, ValueError};
+        use std::{cell::Cell, rc::Rc};
+
+        #[derive(Debug, Opaque)]
+        #[opaque(runtime, runtime_memory = 64)]
+        struct Probe(Rc<Cell<usize>>);
+
+        impl Clone for Probe {
+            fn clone(&self) -> Self {
+                self.0.set(self.0.get() + 1);
+                Self(self.0.clone())
+            }
+        }
+
+        let mut heap = unsafe { Heap::new() };
+        let clones = Rc::new(Cell::new(0));
+        let opaque = heap.insert(RuntimeValue::Opaque(RuntimeOpaqueWrapper::local(Probe(clones.clone()))));
+        let array = heap.insert(RuntimeValue::Object(vec![opaque]));
+        let instance = StackValue::from(array.clone());
+        let mut params = [StackValue::from(array)];
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        context.increase_memory_usage(context.memory_left() - 95).unwrap();
+        assert!(matches!(
+            detach_instance_aliases(&instance, &mut params, &mut heap, &mut context),
+            Err(EnvironmentError::ValueError(ValueError::MaxMemoryReached(96, 95)))
+        ));
+        assert_eq!(clones.get(), 0);
+        assert_eq!(params[0].id(), instance.id());
+
+        let mut context = VMContext::default();
+        context.set_gas_limit(11);
+
+        assert!(matches!(
+            detach_instance_aliases(&instance, &mut params, &mut heap, &mut context),
+            Err(EnvironmentError::NotEnoughGas { .. })
+        ));
+        assert_eq!(clones.get(), 0);
+        assert_eq!(params[0].id(), instance.id());
+
+        let mut context = VMContext::default();
+        detach_instance_aliases(&instance, &mut params, &mut heap, &mut context).unwrap();
+        assert_eq!(context.current_gas_usage(), 12);
+        assert!(clones.get() > 0);
+        assert!(params[0].is_owned());
+    }
 
     #[test]
     fn test_no_duplicated_params_all_owned() {

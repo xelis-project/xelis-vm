@@ -19,7 +19,7 @@ use silex_types::{
     Heap,
 };
 
-use super::iter::{BaseSource, PipeStep, XIterator};
+use super::iter::{BaseSource, PipeStep, XIterator, BUFFER_ITEM_BYTES, PAIR_ALLOCATION, SLOT_ALLOCATION, reserve_allocation, reserve_value_copy};
 
 /// A single transformation step inside an [`Aggregated`] pipeline.
 ///
@@ -143,8 +143,8 @@ impl TerminalOp {
     }
 
     /// Consume the fully-collected `items` and produce the syscall result.
-    pub(crate) fn finish<M: 'static>(self, items: VecDeque<ValuePointer>, heap: &mut Heap) -> FnReturnType<M> {
-        drive(Collection::Finish { items, op: self }, heap)
+    pub(crate) fn finish<M: 'static>(self, items: VecDeque<ValuePointer>, heap: &mut Heap, context: &mut VMContext, allocated: &mut usize) -> FnReturnType<M> {
+        drive(Collection::Finish { items, op: self }, heap, context, allocated)
     }
 
 }
@@ -172,20 +172,25 @@ enum Collection<M> {
     Result(SysCallResult<M>),
 }
 
-fn drive<M: 'static>(mut next: Collection<M>, heap: &mut Heap) -> FnReturnType<M> {
+fn drive<M: 'static>(mut next: Collection<M>, heap: &mut Heap, context: &mut VMContext, allocated: &mut usize) -> FnReturnType<M> {
     loop {
+        context.increase_gas_usage(1)?;
         next = match next {
             Collection::Result(result) => return Ok(result),
-            Collection::Collect { mut iter, items, op } => collect_work(&mut iter, items, op, heap)?,
-            Collection::Steps { items, steps, then } => finish_aggregated(items, steps, then, heap)?,
-            Collection::Flatten { containers, flat, then } => flatten_finish(containers, flat, then, heap)?,
+            Collection::Collect { mut iter, items, op } => collect_work(&mut iter, items, op, heap, context, allocated)?,
+            Collection::Steps { items, steps, then } => finish_aggregated(items, steps, then, heap, context, allocated)?,
+            Collection::Flatten { containers, flat, then } => flatten_finish(containers, flat, then, heap, context, allocated)?,
             Collection::Finish { mut items, op } => match op {
-                TerminalOp::Collect => return Ok(SysCallResult::Return(RuntimeValue::Object(items.into()).into())),
+                TerminalOp::Collect => {
+                    reserve_allocation(context, allocated, items.len(), BUFFER_ITEM_BYTES)?;
+                    return Ok(SysCallResult::Return(RuntimeValue::Object(items.into()).into()));
+                }
                 TerminalOp::Count => {
-                    let len = items.len() as u32;
+                    let len = u32::try_from(items.len())
+                        .map_err(|_| EnvironmentError::Static("iterator count overflow"))?;
                     return Ok(SysCallResult::Return(PrimitiveInteger::U32(len).into()));
                 }
-                TerminalOp::Sum => return Ok(SysCallResult::Return(sum_items(items, heap)?)),
+                TerminalOp::Sum => return Ok(SysCallResult::Return(sum_items(items, heap, context)?)),
                 TerminalOp::ForEach(f) => return apply_items_none(items, f, 0, heap),
                 TerminalOp::Find(pred) => return apply_items_find(items, pred, 0, heap),
                 TerminalOp::Any(pred) => return apply_items_any(items, pred, 0, heap),
@@ -218,39 +223,51 @@ fn finish_aggregated<M: 'static>(
     mut steps: VecDeque<AggStep>,
     then: TerminalOp,
     heap: &mut Heap,
+    context: &mut VMContext,
+    allocated: &mut usize,
 ) -> Result<Collection<M>, EnvironmentError> {
     while let Some(step) = steps.pop_front() {
+        context.increase_gas_usage(1)?;
         match step {
             AggStep::Skip(n) => {
-                items.drain(..n.min(items.len()));
+                let n = n.min(items.len());
+                context.increase_gas_usage(n as u64)?;
+                items.drain(..n);
             }
             AggStep::Take(n) => {
+                context.increase_gas_usage(items.len().saturating_sub(n) as u64)?;
                 items.truncate(n);
             }
             AggStep::Enumerate(counter) => {
-                let enumerated: VecDeque<ValuePointer> = items.into_iter().enumerate().map(|(i, item)| {
+                let len = u32::try_from(items.len())
+                    .map_err(|_| EnvironmentError::Static("iterator index overflow"))?;
+                counter.checked_add(len)
+                    .ok_or(EnvironmentError::Static("iterator index overflow"))?;
+                reserve_allocation(context, allocated, items.len(), PAIR_ALLOCATION + BUFFER_ITEM_BYTES)?;
+                items = items.into_iter().enumerate().map(|(i, item)| {
                     let pair = RuntimeValue::Object(vec![
                         heap.insert(Primitive::Integer(PrimitiveInteger::U32(counter + i as u32)).into()),
                         item,
                     ]);
                     heap.insert(pair)
                 }).collect();
-                items = enumerated;
             }
             AggStep::Prepend(prefix) => {
                 let mut combined = prefix;
+                reserve_allocation(context, allocated, items.len().saturating_add(combined.len()), BUFFER_ITEM_BYTES)?;
                 combined.extend(items.drain(..));
                 items = combined;
             }
             AggStep::ZipMerge(left) => {
                 let mut left = left;
                 let len = left.len().min(items.len());
+                context.increase_gas_usage((left.len().max(items.len()) - len) as u64)?;
+                reserve_allocation(context, allocated, len, PAIR_ALLOCATION + BUFFER_ITEM_BYTES)?;
                 left.truncate(len);
                 items.truncate(len);
-                let zipped: VecDeque<ValuePointer> = left.into_iter().zip(items).map(|(l, r)| {
-                    heap.insert(RuntimeValue::Object(vec![l, r]))
+                items = left.into_iter().zip(items).map(|(left, right)| {
+                    heap.insert(RuntimeValue::Object(vec![left, right]))
                 }).collect();
-                items = zipped;
             }
             AggStep::Map(closure) => {
                 // Need per-item VM callbacks; package remaining steps + then as continuation.
@@ -258,14 +275,14 @@ fn finish_aggregated<M: 'static>(
                 if items.is_empty() {
                     return Ok(Collection::Finish { items, op: cont });
                 }
-                return Ok(Collection::Result(apply_items_map(items, closure, VecDeque::new(), cont, heap)?));
+                return Ok(Collection::Result(apply_items_map(items, closure, VecDeque::new(), cont, heap, context, allocated)?));
             }
             AggStep::Filter(closure) => {
                 let cont = TerminalOp::Aggregated { steps, then: Box::new(then) };
                 if items.is_empty() {
                     return Ok(Collection::Finish { items, op: cont });
                 }
-                return Ok(Collection::Result(apply_items_filter(items, closure, VecDeque::new(), cont, heap)?));
+                return Ok(Collection::Result(apply_items_filter(items, closure, VecDeque::new(), cont, heap, context, allocated)?));
             }
             AggStep::Chain(remaining) => {
                 // Collect `remaining` into a *fresh* accumulator so that any pipe
@@ -293,6 +310,7 @@ fn finish_aggregated<M: 'static>(
             AggStep::Rev => {
                 // Reverse the accumulated items in-place.
                 let n = items.len();
+                context.increase_gas_usage((n / 2) as u64)?;
                 for i in 0..n / 2 {
                     items.swap(i, n - 1 - i);
                 }
@@ -310,10 +328,17 @@ fn flatten_finish<M: 'static>(
     mut flat: VecDeque<ValuePointer>,
     then: TerminalOp,
     heap: &mut Heap,
+    context: &mut VMContext,
+    allocated: &mut usize,
 ) -> Result<Collection<M>, EnvironmentError> {
     while let Some(ptr) = containers.pop_front() {
+        context.increase_gas_usage(1)?;
+        reserve_value_copy(context, allocated, ptr.as_ref(heap), heap)?;
         match ptr.into_owned(heap)? {
-            RuntimeValue::Object(v) => flat.extend(v),
+            RuntimeValue::Object(v) => {
+                reserve_allocation(context, allocated, v.len(), BUFFER_ITEM_BYTES)?;
+                flat.extend(v);
+            }
             RuntimeValue::Opaque(w) => {
                 let inner = w.into_inner::<XIterator>()
                     .map_err(|_| EnvironmentError::Static("flatten: expected Iterator or array"))?;
@@ -323,7 +348,8 @@ fn flatten_finish<M: 'static>(
                     return Ok(Collection::Collect { iter: inner, items: flat, op: then.push_step(AggStep::FlattenContinue(containers)) });
                 }
                 let mut it = inner;
-                while let Some(item) = it.next_sync(heap)? {
+                while let Some(item) = it.next_sync_metered(heap, context, allocated)? {
+                    reserve_allocation(context, allocated, 1, BUFFER_ITEM_BYTES)?;
                     flat.push_back(item);
                 }
             }
@@ -343,9 +369,9 @@ fn flatten_finish<M: 'static>(
 /// - Sync leaf (Dequeue, Once, Empty): drained in a tight inner loop, O(1) stack.
 /// - Unfold: one `ExecuteAndCallback` per generated item; O(1) Rust stack per item.
 /// - Map / Filter pipe steps invoke `apply_items_*` via `AggStep`.
-pub(crate) fn lazy_collect<M: 'static>(iter: &mut XIterator, acc: VecDeque<ValuePointer>, op: TerminalOp, heap: &mut Heap) -> FnReturnType<M> {
-    let work = collect_work(iter, acc, op, heap)?;
-    drive(work, heap)
+pub(crate) fn lazy_collect<M: 'static>(iter: &mut XIterator, acc: VecDeque<ValuePointer>, op: TerminalOp, heap: &mut Heap, context: &mut VMContext, allocated: &mut usize) -> FnReturnType<M> {
+    let work = collect_work(iter, acc, op, heap, context, allocated)?;
+    drive(work, heap, context, allocated)
 }
 
 fn collect_work<M: 'static>(
@@ -353,11 +379,14 @@ fn collect_work<M: 'static>(
     mut acc: VecDeque<ValuePointer>,
     mut op: TerminalOp,
     heap: &mut Heap,
+    context: &mut VMContext,
+    allocated: &mut usize,
 ) -> Result<Collection<M>, EnvironmentError> {
     // Convert each PipeStep into an AggStep. `push_step` prepends, so we
     // iterate the pipe back-to-front: the first pipe step ends up first
     // in the resulting AggStep queue.
     while let Some(step) = iter.pipe.pop_back() {
+        context.increase_gas_usage(1)?;
         let agg = match step {
             PipeStep::Map(cl) => AggStep::Map(cl),
             PipeStep::Filter(cl) => AggStep::Filter(cl),
@@ -375,11 +404,18 @@ fn collect_work<M: 'static>(
     // Now drain the leaf source into acc, then apply op.
     match &mut iter.source {
         BaseSource::Dequeue(d) => {
-            acc.extend(d.drain(..));
+            if acc.is_empty() {
+                context.increase_gas_usage(d.len() as u64)?;
+                acc = mem::take(d);
+            } else {
+                reserve_allocation(context, allocated, d.len(), BUFFER_ITEM_BYTES)?;
+                acc.extend(d.drain(..));
+            }
             Ok(Collection::Finish { items: acc, op })
         }
         BaseSource::Once(slot) => {
             if let Some(ptr) = slot.take() {
+                reserve_allocation(context, allocated, 1, BUFFER_ITEM_BYTES)?;
                 acc.push_back(ptr);
             }
             Ok(Collection::Finish { items: acc, op })
@@ -398,33 +434,38 @@ fn collect_work<M: 'static>(
                 acc: VecDeque<ValuePointer>,
                 op: TerminalOp,
                 take_limit: Option<usize>,
+                allocated: usize,
             }
 
             fn callback<'params, 'ty, 'r, M: 'static>(
                 state: CallbackState,
                 params: FnParams<'params>,
                 heap: &mut Heap,
-                _: &mut VMContext<'ty, 'r>,
+                context: &mut VMContext<'ty, 'r>,
             ) -> Result<SysCallResult<M>, EnvironmentError> {
                 let mut s = state.downcast::<LocalState>()
                     .map_err(|_| EnvironmentError::InvalidCallbackState)?;
 
+                context.ensure_memory_available(s.allocated)?;
+                let allocated = &mut s.allocated;
                 let value = params.first_mut().map(StackValue::take)
-                    .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?.into_owned(heap)?;
+                    .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
+                reserve_value_copy(context, allocated, value.as_ref(heap), heap)?;
 
-                match value {
+                match value.into_owned(heap)? {
                     RuntimeValue::Primitive(Primitive::Null) => {
-                        s.op.finish(s.acc, heap)
+                        s.op.finish(s.acc, heap, context, allocated)
                     },
                     RuntimeValue::Object(tuple) => {
                         if tuple.len() != 2 {
                             return Err(EnvironmentError::Static("unfold: expected (item, next_state)"));
                         }
                         let mut fields = tuple.into_iter();
+                        reserve_allocation(context, allocated, 1, BUFFER_ITEM_BYTES)?;
                         s.acc.push_back(fields.next().expect("unfold item"));
                         let seed = fields.next().expect("unfold seed");
                         if s.take_limit.map_or(false, |lim| s.acc.len() >= lim) {
-                            return s.op.finish(s.acc, heap);
+                            return s.op.finish(s.acc, heap, context, allocated);
                         }
                         let next_seed: StackValue = heap.take(seed).into();
                         Ok(SysCallResult::ExecuteAndCallback {
@@ -441,7 +482,7 @@ fn collect_work<M: 'static>(
             Ok(Collection::Result(SysCallResult::ExecuteAndCallback {
                 ptr: closure.clone(),
                 params: vec![seed.reference(heap)],
-                state: Box::new(LocalState { closure: closure.reference(heap), acc, op, take_limit }),
+                state: Box::new(LocalState { closure: closure.reference(heap), acc, op, take_limit, allocated: *allocated }),
                 callback_params_len: 1,
                 callback: CallbackType::Sync(callback::<M>),
             }))
@@ -457,9 +498,11 @@ pub(crate) fn apply_items_map<M: 'static>(
     mapped: VecDeque<ValuePointer>,
     then: TerminalOp,
     heap: &mut Heap,
+    context: &mut VMContext,
+    allocated: &mut usize,
 ) -> FnReturnType<M> {
     let Some(item) = items.pop_front() else {
-        return then.finish(mapped, heap);
+        return then.finish(mapped, heap, context, allocated);
     };
 
     struct LocalState {
@@ -467,16 +510,22 @@ pub(crate) fn apply_items_map<M: 'static>(
         closure: StackValue,
         mapped: VecDeque<ValuePointer>,
         then: TerminalOp,
+        allocated: usize,
     }
 
     fn callback<'params, 'ty, 'r, M: 'static>(
         state: CallbackState,
         params: FnParams<'params>,
         heap: &mut Heap,
-        _: &mut VMContext<'ty, 'r>,
+        context: &mut VMContext<'ty, 'r>,
     ) -> Result<SysCallResult<M>, EnvironmentError> {
         let mut s = state.downcast::<LocalState>().map_err(|_| EnvironmentError::InvalidCallbackState)?;
-        let result = params.first_mut().map(StackValue::take).ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?.into_owned(heap)?;
+        context.ensure_memory_available(s.allocated)?;
+        let allocated = &mut s.allocated;
+        let result = params.first_mut().map(StackValue::take).ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
+        reserve_value_copy(context, allocated, result.as_ref(heap), heap)?;
+        reserve_allocation(context, allocated, 1, SLOT_ALLOCATION + BUFFER_ITEM_BYTES)?;
+        let result = result.into_owned(heap)?;
         s.mapped.push_back(heap.insert(result));
 
         if let Some(next) = s.items.pop_front() {
@@ -488,12 +537,12 @@ pub(crate) fn apply_items_map<M: 'static>(
                 callback: CallbackType::Sync(callback::<M>),
             });
         }
-        s.then.finish(s.mapped, heap)
+        s.then.finish(s.mapped, heap, context, allocated)
     }
     Ok(SysCallResult::ExecuteAndCallback {
         ptr: closure.clone(),
         params: vec![heap.take(item).into()],
-        state: Box::new(LocalState { items, closure, mapped, then }),
+        state: Box::new(LocalState { items, closure, mapped, then, allocated: *allocated }),
         callback_params_len: 1,
         callback: CallbackType::Sync(callback::<M>),
     })
@@ -507,9 +556,11 @@ pub(crate) fn apply_items_filter<M: 'static>(
     kept: VecDeque<ValuePointer>,
     then: TerminalOp,
     heap: &mut Heap,
+    context: &mut VMContext,
+    allocated: &mut usize,
 ) -> FnReturnType<M> {
     let Some(current) = items.pop_front() else {
-        return then.finish(kept, heap);
+        return then.finish(kept, heap, context, allocated);
     };
 
     struct LocalState {
@@ -518,21 +569,25 @@ pub(crate) fn apply_items_filter<M: 'static>(
         closure: StackValue,
         kept: VecDeque<ValuePointer>,
         then: TerminalOp,
+        allocated: usize,
     }
 
     fn callback<'params, 'ty, 'r, M: 'static>(
         state: CallbackState,
         params: FnParams<'params>,
         heap: &mut Heap,
-        _: &mut VMContext<'ty, 'r>,
+        context: &mut VMContext<'ty, 'r>,
     ) -> Result<SysCallResult<M>, EnvironmentError> {
         let mut s = state.downcast::<LocalState>()
             .map_err(|_| EnvironmentError::InvalidCallbackState)?;
+        context.ensure_memory_available(s.allocated)?;
+        let allocated = &mut s.allocated;
         let keep = params.first()
             .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?
             .as_bool(heap)?;
 
         if keep {
+            reserve_allocation(context, allocated, 1, BUFFER_ITEM_BYTES)?;
             s.kept.push_back(s.current);
         }
 
@@ -546,12 +601,12 @@ pub(crate) fn apply_items_filter<M: 'static>(
                 callback: CallbackType::Sync(callback::<M>),
             });
         }
-        s.then.finish(s.kept, heap)
+        s.then.finish(s.kept, heap, context, allocated)
     }
     Ok(SysCallResult::ExecuteAndCallback {
         ptr: closure.clone(),
         params: vec![current.clone_value(heap).into()],
-        state: Box::new(LocalState { items, current, closure, kept, then }),
+        state: Box::new(LocalState { items, current, closure, kept, then, allocated: *allocated }),
         callback_params_len: 1,
         callback: CallbackType::Sync(callback::<M>),
     })
@@ -832,7 +887,8 @@ pub(crate) fn apply_items_fold<M: 'static>(
 /// Uses `Primitive::add` which keeps the exact type (u8, u16, …, u256) and
 /// wrapping semantics.  Returns `U64(0)` for an empty list as a
 /// conventional fallback (the type cannot be inferred without items).
-pub(crate) fn sum_items(items: VecDeque<ValuePointer>, heap: &mut Heap) -> Result<StackValue, EnvironmentError> {
+pub(crate) fn sum_items(items: VecDeque<ValuePointer>, heap: &mut Heap, context: &mut VMContext) -> Result<StackValue, EnvironmentError> {
+    context.increase_gas_usage(items.len() as u64)?;
     let mut acc: Option<Primitive> = None;
     for ptr in &items {
         match ptr.as_ref(heap) {
@@ -860,6 +916,7 @@ pub(crate) fn sum_items(items: VecDeque<ValuePointer>, heap: &mut Heap) -> Resul
 #[derive(Debug, Clone)]
 pub(crate) struct IteratorWriteBack {
     slot: StackValue,
+    allocated: usize,
 }
 
 /// Restore detached callback-generated state to its VM slot.
@@ -883,9 +940,10 @@ fn write_back_iter(
 /// ```
 ///
 /// Returns `true` if a chain was promoted, `false` if none remain.
-fn promote_chain_to_source(iter: &mut XIterator) -> bool {
+fn promote_chain_to_source(iter: &mut XIterator, context: &mut VMContext) -> Result<bool, EnvironmentError> {
+    context.increase_gas_usage(iter.pipe.len() as u64)?;
     let Some(pos) = iter.pipe.iter().position(|s| matches!(s, PipeStep::Chain(_))) else {
-        return false;
+        return Ok(false);
     };
 
     if let Some(PipeStep::Chain(chain)) = iter.pipe.remove(pos) {
@@ -898,7 +956,7 @@ fn promote_chain_to_source(iter: &mut XIterator) -> bool {
         *iter = replacement;
     }
 
-    true
+    Ok(true)
 }
 
 /// Push `item` back to the front of `iter`'s source so it is seen again on
@@ -933,19 +991,21 @@ fn lazy_next_pull<M: 'static>(
     mut iter: XIterator,
     write_back: IteratorWriteBack,
     heap: &mut Heap,
+    context: &mut VMContext,
 ) -> FnReturnType<M> {
     loop {
+        context.increase_gas_usage(1)?;
         let raw = match &mut iter.source {
             BaseSource::Dequeue(d) => d.pop_front(),
             BaseSource::Once(slot) => slot.take(),
             BaseSource::Empty => None,
-            BaseSource::Unfold { .. } => return lazy_next_unfold(iter, write_back, heap),
+            BaseSource::Unfold { .. } => return lazy_next_unfold(iter, write_back, heap, context),
         };
 
         match raw {
-            Some(item) => return lazy_next_pipe(iter, item, 0, write_back, heap),
+            Some(item) => return lazy_next_pipe(iter, item, 0, write_back, heap, context),
             None => {
-                if !promote_chain_to_source(&mut iter) {
+                if !promote_chain_to_source(&mut iter, context)? {
                     write_back_iter(write_back, XIterator::empty(), heap)?;
                     return Ok(SysCallResult::Return(Primitive::Null.into()));
                 }
@@ -960,19 +1020,20 @@ fn lazy_next_pull<M: 'static>(
 /// `NeedsCallback` if the source is `Unfold`.
 enum SourcePull { Item(Option<ValuePointer>), NeedsCallback }
 
-fn pull_sync_source(iter: &mut XIterator) -> SourcePull {
+fn pull_sync_source(iter: &mut XIterator, context: &mut VMContext) -> Result<SourcePull, EnvironmentError> {
     loop {
+        context.increase_gas_usage(1)?;
         let raw = match &mut iter.source {
             BaseSource::Dequeue(d) => d.pop_front(),
             BaseSource::Once(slot) => slot.take(),
             BaseSource::Empty => None,
-            BaseSource::Unfold { .. } => return SourcePull::NeedsCallback,
+            BaseSource::Unfold { .. } => return Ok(SourcePull::NeedsCallback),
         };
         match raw {
-            Some(item) => return SourcePull::Item(Some(item)),
+            Some(item) => return Ok(SourcePull::Item(Some(item))),
             None => {
-                if !promote_chain_to_source(iter) {
-                    return SourcePull::Item(None);
+                if !promote_chain_to_source(iter, context)? {
+                    return Ok(SourcePull::Item(None));
                 }
                 // Loop: pull from the newly-promoted source.
             }
@@ -991,12 +1052,14 @@ fn lazy_next_pipe<M: 'static>(
     mut iter: XIterator,
     mut current: ValuePointer,
     start_idx: usize,
-    write_back: IteratorWriteBack,
+    mut write_back: IteratorWriteBack,
     heap: &mut Heap,
+    context: &mut VMContext,
 ) -> FnReturnType<M> {
     let mut idx = start_idx;
 
     loop {
+        context.increase_gas_usage(1)?;
         if idx >= iter.pipe.len() {
             // Item passed every step — yield it and write back the iterator state.
             write_back_iter(write_back, iter, heap)?;
@@ -1021,12 +1084,9 @@ fn lazy_next_pipe<M: 'static>(
 
         // Lazy Zip: if the right side requires no callbacks, advance one item from each
         // side without collecting the full sequence on either side.
-        // (The borrow of right_box ends after `next_sync(heap)`: NLL lets us reborrow `iter`
-        //  in the main match below when this early-return path is not taken.)
         if let PipeStep::Zip(right_box) = &mut iter.pipe[idx] {
             if !right_box.needs_callback() {
-                let r = right_box.next_sync(heap)?;
-                // right_box borrow ends here (NLL: last use above)
+                let r = right_box.next_sync_metered(heap, context, &mut write_back.allocated)?;
                 match r {
                     None => {
                         // Right side exhausted, zip has terminated
@@ -1034,6 +1094,7 @@ fn lazy_next_pipe<M: 'static>(
                         return Ok(SysCallResult::Return(Primitive::Null.into()));
                     }
                     Some(r_val) => {
+                        reserve_allocation(context, &mut write_back.allocated, 1, PAIR_ALLOCATION)?;
                         current = heap.insert(RuntimeValue::Object(vec![current, r_val]));
                         idx += 1;
                         continue;
@@ -1048,7 +1109,7 @@ fn lazy_next_pipe<M: 'static>(
                     *n -= 1;
                     // Item consumed by skip; fetch the next one iteratively
                     // for sync sources to avoid O(n) stack growth.
-                    match pull_sync_source(&mut iter) {
+                    match pull_sync_source(&mut iter, context)? {
                         SourcePull::Item(Some(item)) => {
                             current = item;
                             idx = 0;
@@ -1061,7 +1122,7 @@ fn lazy_next_pipe<M: 'static>(
                         SourcePull::NeedsCallback => {
                             // Unfold source: fall back to callback path (bounded
                             // by the callback roundtrip, so no stack overflow).
-                            return lazy_next_pull(iter, write_back, heap);
+                            return lazy_next_pull(iter, write_back, heap, context);
                         }
                     }
                 }
@@ -1077,7 +1138,9 @@ fn lazy_next_pipe<M: 'static>(
             }
             PipeStep::Enumerate(counter) => {
                 let c = *counter;
-                *counter += 1;
+                *counter = counter.checked_add(1)
+                    .ok_or(EnvironmentError::Static("iterator index overflow"))?;
+                reserve_allocation(context, &mut write_back.allocated, 1, PAIR_ALLOCATION)?;
                 let counter = heap.insert(Primitive::Integer(PrimitiveInteger::U32(c)).into());
                 current = heap.insert(RuntimeValue::Object(vec![
                     counter,
@@ -1103,18 +1166,21 @@ fn lazy_next_pipe<M: 'static>(
                     state: CallbackState,
                     params: FnParams<'params>,
                     heap: &mut Heap,
-                    _: &mut VMContext<'ty, 'r>,
+                    context: &mut VMContext<'ty, 'r>,
                 ) -> Result<SysCallResult<M>, EnvironmentError> {
-                    let s = state
+                    let mut s = state
                         .downcast::<LocalState>()
                         .map_err(|_| EnvironmentError::InvalidCallbackState)?;
+                    context.ensure_memory_available(s.write_back.allocated)?;
                     let mapped = params
                         .drain(..)
                         .next()
                         .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
+                    reserve_value_copy(context, &mut s.write_back.allocated, mapped.as_ref(heap), heap)?;
+                    reserve_allocation(context, &mut s.write_back.allocated, 1, SLOT_ALLOCATION)?;
                     let mapped = mapped.into_owned(heap)?;
                     let ptr = heap.insert(mapped);
-                    lazy_next_pipe(s.iter, ptr, s.pipe_idx + 1, s.write_back, heap)
+                    lazy_next_pipe(s.iter, ptr, s.pipe_idx + 1, s.write_back, heap, context)
                 }
                 return Ok(SysCallResult::ExecuteAndCallback {
                     ptr: closure,
@@ -1137,20 +1203,21 @@ fn lazy_next_pipe<M: 'static>(
                     state: CallbackState,
                     params: FnParams<'params>,
                     heap: &mut Heap,
-                    _: &mut VMContext<'ty, 'r>,
+                    context: &mut VMContext<'ty, 'r>,
                 ) -> Result<SysCallResult<M>, EnvironmentError> {
                     let s = state
                         .downcast::<LocalState>()
                         .map_err(|_| EnvironmentError::InvalidCallbackState)?;
+                    context.ensure_memory_available(s.write_back.allocated)?;
                     let keep = params
                         .first()
                         .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?
                         .as_bool(heap)?;
                     if keep {
-                        lazy_next_pipe(s.iter, s.current, s.pipe_idx + 1, s.write_back, heap)
+                        lazy_next_pipe(s.iter, s.current, s.pipe_idx + 1, s.write_back, heap, context)
                     } else {
                         // Item rejected — go back and pull the next one.
-                        lazy_next_pull(s.iter, s.write_back, heap)
+                        lazy_next_pull(s.iter, s.write_back, heap, context)
                     }
                 }
                 return Ok(SysCallResult::ExecuteAndCallback {
@@ -1166,11 +1233,14 @@ fn lazy_next_pipe<M: 'static>(
             // Zip with an async right side (needs_callback() == true) also falls back here.
             PipeStep::Rev | PipeStep::Zip(_) => {
                 prepend_item_to_source(&mut iter, current)?;
+                let mut allocated = write_back.allocated;
                 return lazy_collect(
                     &mut iter,
                     VecDeque::new(),
                     TerminalOp::Next(Box::new(write_back)),
                     heap,
+                    context,
+                    &mut allocated,
                 );
             }
             // Flatten is fully lazy: `pending` holds remaining inner elements from the
@@ -1179,6 +1249,7 @@ fn lazy_next_pipe<M: 'static>(
             // (the next outer item) by moving its elements into pending and yielding the
             // first element immediately.
             PipeStep::Flatten(pending) => {
+                reserve_value_copy(context, &mut write_back.allocated, current.as_ref(heap), heap)?;
                 let item_cell = current.into_owned(heap)?;
                 match item_cell {
                     RuntimeValue::Object(elements) => {
@@ -1192,7 +1263,7 @@ fn lazy_next_pipe<M: 'static>(
                             }
                             // Empty inner array: skip to next outer item iteratively.
                             None => {
-                                match pull_sync_source(&mut iter) {
+                                match pull_sync_source(&mut iter, context)? {
                                     SourcePull::Item(Some(item)) => {
                                         current = item;
                                         idx = 0;
@@ -1202,7 +1273,7 @@ fn lazy_next_pipe<M: 'static>(
                                         write_back_iter(write_back, XIterator::empty(), heap)?;
                                         return Ok(SysCallResult::Return(Primitive::Null.into()));
                                     }
-                                    SourcePull::NeedsCallback => return lazy_next_pull(iter, write_back, heap),
+                                    SourcePull::NeedsCallback => return lazy_next_pull(iter, write_back, heap, context),
                                 }
                             }
                         }
@@ -1217,7 +1288,8 @@ fn lazy_next_pipe<M: 'static>(
                         }
                         let mut it = inner;
                         let mut d = VecDeque::new();
-                        while let Some(item) = it.next_sync(heap)? {
+                        while let Some(item) = it.next_sync_metered(heap, context, &mut write_back.allocated)? {
+                            reserve_allocation(context, &mut write_back.allocated, 1, BUFFER_ITEM_BYTES)?;
                             d.push_back(item);
                         }
                         let first = d.pop_front();
@@ -1228,7 +1300,7 @@ fn lazy_next_pipe<M: 'static>(
                                 idx += 1;
                             }
                             None => {
-                                match pull_sync_source(&mut iter) {
+                                match pull_sync_source(&mut iter, context)? {
                                     SourcePull::Item(Some(item)) => {
                                         current = item;
                                         idx = 0;
@@ -1238,7 +1310,7 @@ fn lazy_next_pipe<M: 'static>(
                                         write_back_iter(write_back, XIterator::empty(), heap)?;
                                         return Ok(SysCallResult::Return(Primitive::Null.into()));
                                     }
-                                    SourcePull::NeedsCallback => return lazy_next_pull(iter, write_back, heap),
+                                    SourcePull::NeedsCallback => return lazy_next_pull(iter, write_back, heap, context),
                                 }
                             }
                         }
@@ -1257,6 +1329,7 @@ fn lazy_next_unfold<M: 'static>(
     mut iter: XIterator,
     write_back: IteratorWriteBack,
     heap: &mut Heap,
+    context: &mut VMContext,
 ) -> FnReturnType<M> {
     let (closure, seed) = match &mut iter.source {
         BaseSource::Unfold { closure, state: Some(s) } => {
@@ -1264,8 +1337,8 @@ fn lazy_next_unfold<M: 'static>(
         }
         BaseSource::Unfold { state: None, .. } => {
             iter.source = BaseSource::Empty;
-            if promote_chain_to_source(&mut iter) {
-                return lazy_next_pull(iter, write_back, heap);
+            if promote_chain_to_source(&mut iter, context)? {
+                return lazy_next_pull(iter, write_back, heap, context);
             }
             write_back_iter(write_back, XIterator::empty(), heap)?;
             return Ok(SysCallResult::Return(Primitive::Null.into()));
@@ -1282,22 +1355,23 @@ fn lazy_next_unfold<M: 'static>(
         state: CallbackState,
         params: FnParams<'params>,
         heap: &mut Heap,
-        _: &mut VMContext<'ty, 'r>,
+        context: &mut VMContext<'ty, 'r>,
     ) -> Result<SysCallResult<M>, EnvironmentError> {
         let mut s = state
             .downcast::<LocalState>()
             .map_err(|_| EnvironmentError::InvalidCallbackState)?;
+        context.ensure_memory_available(s.write_back.allocated)?;
         let result = params
             .drain(..)
             .next()
-            .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?
-            .into_owned(heap)?;
+            .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
+        reserve_value_copy(context, &mut s.write_back.allocated, result.as_ref(heap), heap)?;
 
-        match result {
+        match result.into_owned(heap)? {
             RuntimeValue::Primitive(Primitive::Null) => {
                 s.iter.source = BaseSource::Empty;
-                if promote_chain_to_source(&mut s.iter) {
-                    return lazy_next_pull(s.iter, s.write_back, heap);
+                if promote_chain_to_source(&mut s.iter, context)? {
+                    return lazy_next_pull(s.iter, s.write_back, heap, context);
                 }
                 write_back_iter(s.write_back, XIterator::empty(), heap)?;
                 Ok(SysCallResult::Return(Primitive::Null.into()))
@@ -1309,7 +1383,7 @@ fn lazy_next_unfold<M: 'static>(
                 if let BaseSource::Unfold { state, .. } = &mut s.iter.source {
                     *state = Some(next_state);
                 }
-                lazy_next_pipe(s.iter, item_ptr, 0, s.write_back, heap)
+                lazy_next_pipe(s.iter, item_ptr, 0, s.write_back, heap, context)
             }
             _ => Err(EnvironmentError::Static("unfold: expected optional (item, next_state)")),
         }
@@ -1334,13 +1408,76 @@ pub(crate) fn lazy_next<M: 'static>(
     iter: XIterator,
     write_back: StackValue,
     heap: &mut Heap,
+    context: &mut VMContext,
 ) -> FnReturnType<M> {
-    lazy_next_pull(iter, IteratorWriteBack { slot: write_back }, heap)
+    lazy_next_pull(iter, IteratorWriteBack { slot: write_back, allocated: 0 }, heap, context)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enumeration_checks_memory_before_creating_pairs() {
+        let mut heap = unsafe { Heap::new() };
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        context.increase_memory_usage(context.memory_left() - 1).unwrap();
+        let items = VecDeque::from([heap.insert(PrimitiveInteger::U32(0).into())]);
+        let steps = VecDeque::from([AggStep::Enumerate(0)]);
+
+        assert!(matches!(
+            finish_aggregated::<()>(items, steps, TerminalOp::Count, &mut heap, &mut context, &mut 0),
+            Err(EnvironmentError::OutOfMemory)
+        ));
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn callback_resumes_keep_the_iterator_memory_budget() {
+        let mut heap = unsafe { Heap::new() };
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        context.increase_memory_usage(context.memory_left() - 150).unwrap();
+        let items = VecDeque::from([
+            heap.insert(PrimitiveInteger::U64(1).into()),
+            heap.insert(PrimitiveInteger::U64(2).into()),
+        ]);
+        let result = apply_items_map::<()>(
+            items, Primitive::Null.into(), VecDeque::new(), TerminalOp::Count,
+            &mut heap, &mut context, &mut 0,
+        ).unwrap();
+        let value = || PrimitiveInteger::U64(1).into();
+        let resumed = resume_with_context(result, value(), &mut heap, &mut context).unwrap();
+        assert!(matches!(
+            resume_with_context(resumed, value(), &mut heap, &mut context),
+            Err(EnvironmentError::OutOfMemory)
+        ));
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn callback_resume_stops_before_requesting_more_work() {
+        let mut heap = unsafe { Heap::new() };
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        let items = VecDeque::from([
+            heap.insert(PrimitiveInteger::U64(1).into()),
+            heap.insert(PrimitiveInteger::U64(2).into()),
+        ]);
+        let mut allocated = BUFFER_ITEM_BYTES;
+        let result = apply_items_filter::<()>(
+            items, Primitive::Null.into(), VecDeque::new(), TerminalOp::Count,
+            &mut heap, &mut context, &mut allocated,
+        ).unwrap();
+
+        context.increase_memory_usage(context.memory_left() - BUFFER_ITEM_BYTES + 1).unwrap();
+        assert!(matches!(
+            resume_with_context(result, Primitive::Boolean(false).into(), &mut heap, &mut context),
+            Err(EnvironmentError::OutOfMemory)
+        ));
+        assert!(heap.is_empty());
+    }
 
     // Stored data is shallow, but enumeration creates progressively deeper
     // tuples before flattening retains the remaining nested tuple.
@@ -1363,6 +1500,12 @@ mod tests {
     }
 
     fn resume(result: SysCallResult<()>, value: RuntimeValue, heap: &mut Heap) -> FnReturnType<()> {
+        resume_with_context(result, value, heap, &mut VMContext::default())
+    }
+
+    fn resume_with_context(
+        result: SysCallResult<()>, value: RuntimeValue, heap: &mut Heap, context: &mut VMContext,
+    ) -> FnReturnType<()> {
         let SysCallResult::ExecuteAndCallback {
             state,
             callback: CallbackType::Sync(callback),
@@ -1372,7 +1515,7 @@ mod tests {
             panic!("expected a synchronous callback continuation");
         };
         let mut params = vec![value.into()];
-        callback(state, &mut params, heap, &mut VMContext::default())
+        callback(state, &mut params, heap, context)
     }
 
     fn assert_count(result: SysCallResult<()>, heap: &Heap) {
@@ -1387,8 +1530,10 @@ mod tests {
         let mut heap = unsafe { Heap::new() };
         for nesting in [4, 17, 64] {
             let input = inner_id(nesting, &mut heap);
-            let work = flatten_finish::<()>(VecDeque::from([input]), VecDeque::new(), TerminalOp::Count, &mut heap).unwrap();
-            assert_count(drive(work, &mut heap).unwrap(), &heap);
+            let mut context = VMContext::default();
+            let mut allocated = 0;
+            let work = flatten_finish::<()>(VecDeque::from([input]), VecDeque::new(), TerminalOp::Count, &mut heap, &mut context, &mut allocated).unwrap();
+            assert_count(drive(work, &mut heap, &mut context, &mut allocated).unwrap(), &heap);
         }
     }
 
@@ -1396,7 +1541,7 @@ mod tests {
     fn map_callback_accepts_deep_transformed_items() {
         let mut heap = unsafe { Heap::new() };
         let item = heap.insert(PrimitiveInteger::U64(1).into());
-        let result = apply_items_map::<()>(VecDeque::from([item]), Primitive::Null.into(), VecDeque::new(), TerminalOp::Count.push_step(AggStep::Flatten), &mut heap).unwrap();
+        let result = apply_items_map::<()>(VecDeque::from([item]), Primitive::Null.into(), VecDeque::new(), TerminalOp::Count.push_step(AggStep::Flatten), &mut heap, &mut VMContext::default(), &mut 0).unwrap();
         let value = inner_value(64, &mut heap);
         assert_count(resume(result, value, &mut heap).unwrap(), &heap);
     }
@@ -1405,7 +1550,7 @@ mod tests {
     fn filter_callback_accepts_deep_transformed_items() {
         let mut heap = unsafe { Heap::new() };
         let item = inner_id(64, &mut heap);
-        let result = apply_items_filter::<()>(VecDeque::from([item]), Primitive::Null.into(), VecDeque::new(), TerminalOp::Count.push_step(AggStep::Flatten), &mut heap).unwrap();
+        let result = apply_items_filter::<()>(VecDeque::from([item]), Primitive::Null.into(), VecDeque::new(), TerminalOp::Count.push_step(AggStep::Flatten), &mut heap, &mut VMContext::default(), &mut 0).unwrap();
         assert_count(resume(result, Primitive::Boolean(true).into(), &mut heap).unwrap(), &heap);
     }
 
@@ -1419,7 +1564,7 @@ mod tests {
         };
         iter.push_step(PipeStep::Take(1)).unwrap();
         iter.push_step(PipeStep::Flatten(VecDeque::new())).unwrap();
-        let result = lazy_collect::<()>(&mut iter, VecDeque::new(), TerminalOp::Count, &mut heap).unwrap();
+        let result = lazy_collect::<()>(&mut iter, VecDeque::new(), TerminalOp::Count, &mut heap, &mut VMContext::default(), &mut 0).unwrap();
         let inner = inner_id(64, &mut heap);
         let state = heap.insert(PrimitiveInteger::U64(2).into());
         assert_count(resume(result, RuntimeValue::Object(vec![inner, state]), &mut heap).unwrap(), &heap);

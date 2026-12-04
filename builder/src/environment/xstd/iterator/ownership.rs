@@ -137,7 +137,7 @@ impl Drop for XIterator {
 mod tests {
     use super::*;
     use std::thread::Builder;
-    use silex_environment::SysCallResult;
+    use silex_environment::{SysCallResult, VMContext};
     use silex_types::{Heap, Primitive, PrimitiveInteger};
     use super::super::terminal::{lazy_collect, TerminalOp};
 
@@ -155,7 +155,7 @@ mod tests {
                 let mut iter = XIterator::once(PrimitiveInteger::U64(42).into(), &mut heap).unwrap();
                 for _ in 0..DEPTH {
                     let mut parent = XIterator::empty();
-                    parent.push_step(PipeStep::Chain(Box::new(iter))).unwrap();
+                    parent.pipe.push_back(PipeStep::Chain(Box::new(iter)));
                     iter = parent;
                 }
                 let mut copy = iter.clone();
@@ -236,10 +236,13 @@ mod tests {
                 iter.push_step(PipeStep::Map(Primitive::Null.into())).unwrap();
                 for _ in 0..DEPTH {
                     let mut parent = XIterator::empty();
-                    parent.push_step(PipeStep::Chain(Box::new(iter))).unwrap();
+                    parent.pipe.push_back(PipeStep::Chain(Box::new(iter)));
                     iter = parent;
                 }
-                let result = lazy_collect::<()>(&mut iter, VecDeque::new(), TerminalOp::Count, &mut heap).unwrap();
+                let result = lazy_collect::<()>(
+                    &mut iter, VecDeque::new(), TerminalOp::Count, &mut heap,
+                    &mut VMContext::default(), &mut 0,
+                ).unwrap();
                 let SysCallResult::Return(value) = result else {
                     panic!("expected count");
                 };

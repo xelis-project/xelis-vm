@@ -29,6 +29,7 @@ struct Options {
     eq_cost: Option<Expr>,
     skip_json: bool,
     size: Option<Expr>,
+    runtime_memory: Option<Expr>,
     validate: Option<Expr>,
     children: Option<Expr>,
     children_mut: Option<Expr>,
@@ -73,6 +74,7 @@ fn options(input: &DeriveInput, type_only: bool) -> SynResult<Options> {
                 }
                 "skip_json" if !type_only => options.skip_json = true,
                 "size" if !type_only => options.size = Some(meta.value()?.parse()?),
+                "runtime_memory" if !type_only => options.runtime_memory = Some(meta.value()?.parse()?),
                 "validate" if !type_only => options.validate = Some(meta.value()?.parse()?),
                 "children" if !type_only => options.children = Some(meta.value()?.parse()?),
                 "children_mut" if !type_only => options.children_mut = Some(meta.value()?.parse()?),
@@ -265,6 +267,11 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
             #expression
         }
     });
+    let runtime_memory = options.runtime_memory.map(|expression| quote! {
+        fn runtime_memory_usage(&self) -> ::std::option::Option<usize> {
+            ::std::option::Option::Some(#expression)
+        }
+    });
     let deep_clone = options
         .deep_clone
         .unwrap_or_else(|| parse_quote!(__SilexClone::clone(self)));
@@ -365,6 +372,7 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
                 #hash_cost
                 #eq_cost
                 #size
+                #runtime_memory
                 #validate
                 #children
             }
@@ -392,6 +400,8 @@ fn expand(input: &DeriveInput, type_only: bool) -> SynResult<Tokens> {
 ///   The macro implements the corresponding `OpaqueValue::pre_hash_cost`
 ///   and `OpaqueValue::pre_eq_cost` hooks.
 /// - `size = expression`: override the size used for value accounting.
+/// - `runtime_memory = expression`: account for the container's own runtime bytes
+///   and visit its children when estimating VM memory.
 /// - `validate = expression`: override `OpaqueValue::validate`. The expression
 ///   can refer to `self` and must return `Result<(), ValueError>`.
 /// - `deep_clone = expression`: produce an independent `Self` with retained VM
