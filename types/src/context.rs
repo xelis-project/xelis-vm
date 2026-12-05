@@ -104,6 +104,11 @@ impl<'ty, 'r> VMContext<'ty, 'r> {
         self.gas.charge(gas)
     }
 
+    /// Charge linear byte processing at one gas per eight bytes.
+    pub fn charge_bytes(&mut self, bytes: usize) -> Result<(), GasError> {
+        self.increase_gas_usage(bytes.div_ceil(8) as u64)
+    }
+
     #[inline]
     /// Borrow the same meter used for instruction, native, and memory charges.
     pub fn gas_meter(&mut self) -> &mut GasMeter {

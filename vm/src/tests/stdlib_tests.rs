@@ -369,6 +369,79 @@ fn test_array_sort_and_map() {
     assert_eq!(run_code(code), Primitive::Integer(PrimitiveInteger::U64(5)));
 }
 
+#[test]
+fn arrays_sort_mixed_length_byte_keys_stably() {
+    let code = r#"
+        entry main() {
+            let short = [1u8].to_bytes();
+            let long = [1u8, 2u8].to_bytes();
+            let bytes = [long, short];
+            bytes.sort(true);
+            assert(bytes == [short, long]);
+
+            let values = [2u64, 3u64, 1u64];
+            values.sort_by_key(|x: u64| {
+                if x == 2u64 { return [1u8, 2u8].to_bytes(); }
+                return [1u8].to_bytes();
+            }, true);
+            assert(values == [3u64, 1u64, 2u64]);
+            return 0u64;
+        }
+    "#;
+    assert_eq!(run_code(code), Primitive::Integer(PrimitiveInteger::U64(0)));
+}
+
+#[test]
+fn array_callbacks_cannot_access_the_receiver_through_an_alias() {
+    for (method, extra_argument) in [("map", ""), ("sort_by_key", ", true")] {
+        for operation in ["arr.push(x)", "arr.len()", "arr = [x]"] {
+            let code = format!("entry main() {{ let arr: u64[] = [1u64, 2u64]; arr.{method}(|x: u64| {{ {operation}; return x; }}{extra_argument}); return 0u64; }}");
+            let error = run_code_result(&code).unwrap_err();
+            if operation == "arr = [x]" {
+                assert!(matches!(
+                    error,
+                    VMError::EnvironmentError(EnvironmentError::Static(reason))
+                        if reason == format!("array replaced during {method}")
+                ), "{method}: {error:?}");
+            } else {
+                assert!(matches!(
+                    error,
+                    VMError::EnvironmentError(EnvironmentError::ValueError(ValueError::ExpectedValueOfType(_)))
+                ), "{method} {operation}: {error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn string_ordering_charges_for_operand_bytes() {
+    fn gas_for(operator: &str, len: usize) -> u64 {
+        let left = "a".repeat(len);
+        let right = "b".repeat(len);
+        let code = format!(
+            "entry main() -> bool {{ let left = \"{left}\"; let right = \"{right}\"; return left {operator} right; }}"
+        );
+        let (module, environment) = prepare_module(&code);
+        let mut vm = VM::default();
+        vm.context_mut().set_memory_price_per_byte(0);
+        vm.append_module(ModuleMetadata {
+            module: (&module).into(),
+            environment: (&environment).into(),
+            metadata: (&()).into(),
+        }).unwrap();
+        vm.invoke_entry_chunk(0).unwrap();
+        assert_eq!(
+            vm.run_blocking().unwrap(),
+            OwnedValue::from(Primitive::Boolean(matches!(operator, "<" | "<=")))
+        );
+        vm.context().current_gas_usage()
+    }
+
+    for operator in ["<", ">", "<=", ">="] {
+        assert_eq!(gas_for(operator, 24) - gas_for(operator, 8), 2);
+    }
+}
+
 // ============================================================================
 // STRING TESTS
 // ============================================================================

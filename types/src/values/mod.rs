@@ -132,6 +132,7 @@ impl Default for Primitive {
 impl GasMapKey for Primitive {
     fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
+            Self::String(value) => context.charge_bytes(value.len())?,
             Self::Integer(PrimitiveInteger::U256(_)) => context.increase_gas_usage(U256::HASH_GAS_COST)?,
             Self::Range(range) if matches!(range.as_ref(), PrimitiveRange::U256(_)) => {
                 context.increase_gas_usage(2 * U256::HASH_GAS_COST)?;
@@ -144,6 +145,7 @@ impl GasMapKey for Primitive {
 
     fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
+            Self::String(value) => context.charge_bytes(value.len())?,
             Self::Integer(PrimitiveInteger::U256(value)) => value.pre_eq_cost(context)?,
             Self::Range(range) => {
                 if let PrimitiveRange::U256(range) = range.as_ref() {
@@ -161,6 +163,7 @@ impl Primitive {
     /// Compare values with the VM meter, stopping at the first mismatch.
     pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
+            (Self::String(left), Self::String(right)) => equal_bytes(left.as_bytes(), right.as_bytes(), context),
             (
                 Self::Integer(PrimitiveInteger::U256(left)),
                 Self::Integer(PrimitiveInteger::U256(right)),
@@ -599,6 +602,15 @@ impl Primitive {
     pub fn get_type(&self) -> Result<Type, ValueError> {
         Type::from_value(self).ok_or_else(|| ValueError::UnknownType)
     }
+}
+
+pub(crate) fn equal_bytes(left: &[u8], right: &[u8], context: &mut VMContext) -> Result<bool, ValueError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+
+    context.charge_bytes(left.len())?;
+    Ok(left == right)
 }
 
 impl Display for Primitive {

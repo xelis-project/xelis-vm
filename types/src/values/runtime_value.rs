@@ -654,7 +654,7 @@ impl RuntimeValue {
     pub fn equals(&self, other: &Self, heap: &Heap, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
             (Self::Primitive(left), Self::Primitive(right)) => return left.equals(right, context),
-            (Self::Bytes(left), Self::Bytes(right)) => return Ok(left == right),
+            (Self::Bytes(left), Self::Bytes(right)) => return super::equal_bytes(left, right, context),
             _ => {}
         }
         let mut work = vec![(self, other)];
@@ -670,11 +670,17 @@ impl RuntimeValue {
                         return Ok(false);
                     }
                 }
-                (Self::Bytes(a), Self::Bytes(b)) if a == b => {}
+                (Self::Bytes(a), Self::Bytes(b)) => {
+                    if !super::equal_bytes(a, b, context)? {
+                        return Ok(false);
+                    }
+                }
                 (Self::Object(a), Self::Object(b)) if a.len() == b.len() => {
+                    context.increase_gas_usage(a.len() as u64)?;
                     work.extend(a.iter().zip(b).map(|(a, b)| (a.as_ref(heap), b.as_ref(heap))));
                 }
                 (Self::Map(a), Self::Map(b)) if a.len() == b.len() => {
+                    context.increase_gas_usage(a.len() as u64)?;
                     for ((ak, av), (bk, bv)) in a.iter().zip(b.iter()) {
                         if !ak.equals(bk, context)? {
                             return Ok(false);

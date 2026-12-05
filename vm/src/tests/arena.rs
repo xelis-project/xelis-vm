@@ -148,7 +148,7 @@ fn heap_preserves_legacy_gas_and_memory_accounting() {
             return generated[0] + generated[1] + generated[2] + generated[3] + generated[4]
         }
     "#,
-            (1591, 829, 837),
+            (1596, 829, 837),
         ),
     ];
     for (name, code, expected) in cases {

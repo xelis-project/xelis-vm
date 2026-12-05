@@ -18,7 +18,7 @@ use crate::{
 };
 
 macro_rules! op {
-    ($values: expr, $a: expr, $b: expr, $op: tt) => {{
+    ($context: expr, $a: expr, $b: expr, $op: tt) => {{
         match ($a, $b) {
             (RuntimeValue::Primitive(a), RuntimeValue::Primitive(b)) => match (a, b) {
                 (Primitive::Integer(PrimitiveInteger::U8(a)), Primitive::Integer(PrimitiveInteger::U8(b))) => Primitive::Integer(PrimitiveInteger::U8(a $op b)),
@@ -35,7 +35,7 @@ macro_rules! op {
 }
 
 macro_rules! op_bool {
-    ($values: expr, $a: expr, $b: expr, $op: tt) => {{
+    ($context: expr, $a: expr, $b: expr, $op: tt) => {{
         match ($a, $b) {
             (RuntimeValue::Primitive(a), RuntimeValue::Primitive(b)) => match (a, b) {
                 (Primitive::Integer(PrimitiveInteger::U8(a)), Primitive::Integer(PrimitiveInteger::U8(b))) => Primitive::Integer(PrimitiveInteger::U8(a $op b)),
@@ -53,7 +53,7 @@ macro_rules! op_bool {
 }
 
 macro_rules! op_string {
-    ($values: expr, $a: expr, $b: expr, $op: tt) => {{
+    ($context: expr, $a: expr, $b: expr, $op: tt) => {{
         match ($a, $b) {
             (RuntimeValue::Primitive(a), RuntimeValue::Primitive(b)) => match (a, b) {
                 (Primitive::Integer(PrimitiveInteger::U8(a)), Primitive::Integer(PrimitiveInteger::U8(b))) => Primitive::Integer(PrimitiveInteger::U8(a $op b)),
@@ -94,7 +94,7 @@ macro_rules! op_string {
 }
 
 macro_rules! op_bool_res {
-    ($values: expr, $a: expr, $b: expr, $op: tt) => {{
+    ($context: expr, $a: expr, $b: expr, $op: tt) => {{
         match ($a, $b) {
             (RuntimeValue::Primitive(a), RuntimeValue::Primitive(b)) => match (a, b) {
                 (Primitive::Boolean(a), Primitive::Boolean(b)) => Primitive::Boolean(a $op b),
@@ -104,7 +104,10 @@ macro_rules! op_bool_res {
                 (Primitive::Integer(PrimitiveInteger::U64(a)), Primitive::Integer(PrimitiveInteger::U64(b))) => Primitive::Boolean(a $op b),
                 (Primitive::Integer(PrimitiveInteger::U128(a)), Primitive::Integer(PrimitiveInteger::U128(b))) => Primitive::Boolean(a $op b),
                 (Primitive::Integer(PrimitiveInteger::U256(a)), Primitive::Integer(PrimitiveInteger::U256(b))) => Primitive::Boolean(a $op b),
-                (Primitive::String(a), Primitive::String(b)) => Primitive::Boolean(a $op b),
+                (Primitive::String(a), Primitive::String(b)) => {
+                    $context.charge_bytes(a.len().min(b.len()))?;
+                    Primitive::Boolean(a $op b)
+                }
                 _ => return Err(VMError::IllegalState)
             }
             _ => return Err(VMError::IllegalState)
@@ -113,18 +116,18 @@ macro_rules! op_bool_res {
 }
 
 macro_rules! opcode_op {
-    ($self: expr, $heap: expr, $macr: tt, $op: tt) => {
+    ($self: expr, $context: expr, $heap: expr, $macr: tt, $op: tt) => {
         {
             let right = $self.pop_stack()?;
             let left = $self.pop_stack()?;
             // Push the result to the stack, no need to check as we poped 2 values
-            $self.push_stack_unchecked($macr!(&*$heap, left.as_ref(&*$heap), right.as_ref(&*$heap), $op).into());
+            $self.push_stack_unchecked($macr!($context, left.as_ref($heap), right.as_ref($heap), $op).into());
         }
     };
 }
 
 macro_rules! op_div {
-    ($values: expr, $a: expr, $b: expr, $op: tt) => {{
+    ($context: expr, $a: expr, $b: expr, $op: tt) => {{
         match ($a, $b) {
             (RuntimeValue::Primitive(a), RuntimeValue::Primitive(b)) => match (a, b) {
                 (Primitive::Integer(PrimitiveInteger::U8(a)), Primitive::Integer(PrimitiveInteger::U8(b))) => {
@@ -171,11 +174,11 @@ macro_rules! op_div {
 }
 
 macro_rules! opcode_op_assign {
-    ($self: expr, $heap: expr, $macr: tt, $op: tt) => {
+    ($self: expr, $context: expr, $heap: expr, $macr: tt, $op: tt) => {
         {
             let right = $self.pop_stack()?;
             let mut left = $self.pop_stack()?;
-            let result = $macr!(&*$heap, left.as_ref(&*$heap), right.as_ref(&*$heap), $op);
+            let result = $macr!($heap, left.as_ref($heap), right.as_ref($heap), $op);
 
             $heap.replace_stack(&mut left, result.into());
         }
@@ -184,9 +187,9 @@ macro_rules! opcode_op_assign {
 
 macro_rules! opcode_fn {
     ($fn: ident, $macro1: tt, $macro2: tt, $op: tt) => {
-        pub fn $fn<'code, 'a: 'r, 'ty: 'a, 'r, M>(_: &Backend<'a, 'ty, 'r, M>, stack: &mut Stack<M>, _: &mut ChunkManager, _: &mut ChunkReader<'code>, _: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> Result<InstructionResult<'a, M>, VMError> {
+        pub fn $fn<'code, 'a: 'r, 'ty: 'a, 'r, M>(_: &Backend<'a, 'ty, 'r, M>, stack: &mut Stack<M>, _: &mut ChunkManager, _: &mut ChunkReader<'code>, _context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> Result<InstructionResult<'a, M>, VMError> {
             debug!(stringify!($fn));
-            $macro1!(stack, heap, $macro2, $op);
+            $macro1!(stack, _context, heap, $macro2, $op);
             Ok(InstructionResult::Nothing)
         }
     };

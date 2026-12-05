@@ -150,7 +150,7 @@ impl GasMapKey for OwnedValue {
     fn pre_eq_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
             Self::Primitive(value) => return value.pre_eq_cost(context),
-            Self::Bytes(_) => return Ok(()),
+            Self::Bytes(bytes) => return context.charge_bytes(bytes.len()).map_err(ValueError::from),
             Self::Opaque(value) => return value.pre_eq_cost(context),
             _ => {}
         }
@@ -167,7 +167,11 @@ impl GasMapKey for OwnedValue {
 
                     value.pre_eq_cost(context)?
                 }
-                Self::Object(values) => work.extend(values.iter().rev()),
+                Self::Bytes(bytes) => context.charge_bytes(bytes.len())?,
+                Self::Object(values) => {
+                    context.increase_gas_usage(values.len() as u64)?;
+                    work.extend(values.iter().rev());
+                }
                 _ => {}
             }
         }
@@ -177,7 +181,7 @@ impl GasMapKey for OwnedValue {
     fn pre_hash_cost(&self, context: &mut VMContext<'_, '_>) -> Result<(), ValueError> {
         match self {
             Self::Primitive(value) => return value.pre_hash_cost(context),
-            Self::Bytes(_) => return Ok(()),
+            Self::Bytes(bytes) => return context.charge_bytes(bytes.len()).map_err(ValueError::from),
             _ => {}
         }
 
@@ -185,14 +189,17 @@ impl GasMapKey for OwnedValue {
         while let Some(value) = work.pop() {
             match value {
                 Self::Primitive(value) => value.pre_hash_cost(context)?,
-                Self::Bytes(_) => {}
+                Self::Bytes(bytes) => context.charge_bytes(bytes.len())?,
                 Self::Opaque(value) => {
                     if !value.is_hashable() {
                         return Err(ValueError::InvalidMapKey);
                     }
                     value.pre_hash_cost(context)?;
                 }
-                Self::Object(values) => work.extend(values.iter().rev()),
+                Self::Object(values) => {
+                    context.increase_gas_usage(values.len() as u64)?;
+                    work.extend(values.iter().rev());
+                }
                 Self::Map(_) => return Err(ValueError::InvalidMapKey),
             }
         }
@@ -206,7 +213,7 @@ impl OwnedValue {
     pub fn equals(&self, other: &Self, context: &mut VMContext<'_, '_>) -> Result<bool, ValueError> {
         match (self, other) {
             (Self::Primitive(a), Self::Primitive(b)) => return a.equals(b, context),
-            (Self::Bytes(a), Self::Bytes(b)) => return Ok(a == b),
+            (Self::Bytes(a), Self::Bytes(b)) => return super::equal_bytes(a, b, context),
             _ => {}
         }
         let mut work = vec![(self, other)];
@@ -217,16 +224,22 @@ impl OwnedValue {
                         return Ok(false);
                     }
                 }
-                (Self::Bytes(a), Self::Bytes(b)) if a == b => {}
+                (Self::Bytes(a), Self::Bytes(b)) => {
+                    if !super::equal_bytes(a, b, context)? {
+                        return Ok(false);
+                    }
+                }
                 (Self::Opaque(a), Self::Opaque(b)) => {
                     if !a.equals(b, context)? {
                         return Ok(false);
                     }
                 }
                 (Self::Object(a), Self::Object(b)) if a.len() == b.len() => {
+                    context.increase_gas_usage(a.len() as u64)?;
                     work.extend(a.iter().zip(b).rev());
                 }
                 (Self::Map(a), Self::Map(b)) if a.len() == b.len() => {
+                    context.increase_gas_usage(a.len() as u64 * 2)?;
                     work.extend(
                         a.iter().zip(b).rev().flat_map(|((ak, av), (bk, bv))| [(ak, bk), (av, bv)]),
                     );
