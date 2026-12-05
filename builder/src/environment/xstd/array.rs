@@ -19,6 +19,7 @@ use silex_types::{
     RuntimeValue,
     StackValue,
     Type,
+    ValuePointer,
     U256,
 };
 
@@ -108,11 +109,11 @@ pub fn register<M>(env: &mut EnvironmentBuilder<M>) {
         native(map),
         20,
         Some(Type::Array(Box::new(Type::Any))),
-        "Calls the mapper for each element and returns the mapped values.",
+        "Calls the mapper for each element and returns the mapped values. The array is unavailable while mapping.",
     );
 
     // O(n) to build key cache + sort by key implementation
-    // Only support integer types
+    // Keys may be integers or bytes.
     env.register_native_function_with_comment(
         "sort_by_key",
         Some(Type::Array(Box::new(Type::T(Some(0))))),
@@ -126,7 +127,7 @@ pub fn register<M>(env: &mut EnvironmentBuilder<M>) {
         native(sort_by_key),
         60,
         None,
-        "Sorts the array by keys returned from the key function.",
+        "Sorts the array by keys returned from the key function. The array is unavailable while keys are computed.",
     );
 
     array_number_with_size!(env, u8, U8);
@@ -372,25 +373,76 @@ fn truncate<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMeta
 fn sort<'metadata, M>(zelf: FnInstance, params: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     let zelf = zelf?;
     let ascending = params[0].as_bool(heap)?;
-    let array = zelf.as_vec(heap)?;
-    if array.is_empty() {
-        return Ok(SysCallResult::None)
+    heap.with_value(zelf, |value, heap| {
+        let array = value.as_mut_vec()?;
+        if array.is_empty() {
+            return Ok(SysCallResult::None);
+        }
+
+        let mut memory = check_sort_budget(array.len(), context)?;
+        let result = (|| {
+            let mut keys = Vec::with_capacity(array.len());
+            for id in array.iter() {
+                keys.push(OrdKey::from_value(id.clone().into(), heap, context, &mut memory)?);
+            }
+            let order = sort_order(&keys, ascending, context)?;
+            reorder(array, order.into_iter());
+            Ok(SysCallResult::None)
+        })();
+        context.decrease_memory_usage(memory);
+        result
+    })
+}
+
+fn check_sort_budget(len: usize, context: &mut VMContext) -> Result<usize, EnvironmentError> {
+    let count = len as u64;
+    let gas = count.checked_mul(u64::from(count.ilog2()) + 5)
+        .ok_or(EnvironmentError::GasOverflow)?;
+    context.increase_gas_usage(gas)?;
+
+    // Fixed accounting for a key, two merge buffers, and the final permutation.
+    let bytes = len.checked_mul(64 + 3 * 8).ok_or(EnvironmentError::OutOfMemory)?;
+    context.increase_memory_usage(bytes)?;
+    Ok(bytes)
+}
+
+fn sort_order(keys: &[OrdKey], ascending: bool, context: &mut VMContext) -> Result<Vec<usize>, EnvironmentError> {
+    let len = keys.len();
+    let passes = usize::BITS - len.saturating_sub(1).leading_zeros();
+    let longest = keys.iter().map(OrdKey::byte_len).max().unwrap_or(0);
+    // Each merge pass compares at most len pairs. A comparison can read at most
+    // the longest key's byte length.
+    let gas = (longest.div_ceil(8) as u64)
+        .checked_mul(len as u64)
+        .and_then(|gas| gas.checked_mul(u64::from(passes)))
+        .ok_or(EnvironmentError::GasOverflow)?;
+    context.increase_gas_usage(gas)?;
+
+    let mut order: Vec<_> = (0..len).collect();
+    let mut scratch = vec![0; len];
+    let mut width = 1;
+    while width < len {
+        let chunk = width.saturating_mul(2);
+        for (source, target) in order.chunks(chunk).zip(scratch.chunks_mut(chunk)) {
+            let (left, right) = source.split_at(width.min(source.len()));
+            let (mut l, mut r) = (0, 0);
+            for slot in target {
+                if r == right.len() || (l < left.len() && {
+                    let ordering = keys[left[l]].cmp(&keys[right[r]]);
+                    if ascending { !ordering.is_gt() } else { !ordering.is_lt() }
+                }) {
+                    *slot = left[l];
+                    l += 1;
+                } else {
+                    *slot = right[r];
+                    r += 1;
+                }
+            }
+        }
+        std::mem::swap(&mut order, &mut scratch);
+        width = chunk;
     }
-    let len = array.len() as u64;
-    let log2n = len.ilog2() as u64;
-    context.increase_gas_usage(len * (log2n + 5))?;
-    let mut keys = Vec::with_capacity(array.len());
-    for (i, id) in array.iter().enumerate() {
-        keys.push((i, OrdKey::from_value(id.clone_value(heap))?));
-    }
-    if ascending {
-        keys.sort_by(|a, b| a.1.cmp(&b.1));
-    } else {
-        keys.sort_by(|a, b| b.1.cmp(&a.1));
-    }
-    let array = zelf.as_mut_vec(heap)?;
-    reorder(array, keys.into_iter().map(|(index, _)| index));
-    Ok(SysCallResult::None)
+    Ok(order)
 }
 
 // The sorted order maps each target index to its original source index.
@@ -419,71 +471,89 @@ fn reverse<'metadata, M>(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'meta
 
 pub struct MapState {
     closure_ptr: StackValue,
-    index: usize,
-    ptr: StackValue,
-    tmp: StackValue,
+    receiver: StackValue,
+    array: RuntimeValue,
+    mapped: Vec<ValuePointer>,
+    memory: usize,
 }
 
 fn map<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<'metadata, M>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<M> {
     let key_fn = parameters.remove(0);
     let zelf = zelf?;
 
-    // First we need to prepare a state with all the mapped keys
-    let vec = zelf.as_mut(heap).as_mut_vec()?;
-
-    let len = vec.len();
-    context.increase_gas_usage(len as u64 * 10)?;
-
+    let vec = zelf.as_vec(heap)?;
     let Some(first) = vec.first().cloned() else {
         return Ok(SysCallResult::Return(zelf.take()))
     };
+    let len = vec.len();
+    let gas = (len as u64).checked_mul(10).ok_or(EnvironmentError::GasOverflow)?;
+    context.increase_gas_usage(gas)?;
+    // Account for the result array, its handles, and one heap slot per item.
+    let memory = len.checked_mul(8 + 64).and_then(|bytes| bytes.checked_add(32))
+        .ok_or(EnvironmentError::OutOfMemory)?;
+    context.increase_memory_usage(memory)?;
 
     fn map_callback<'params, 'ty, 'r, M>(
         state: CallbackState,
         params: FnParams<'params>,
         heap: &mut Heap,
-        _: &mut VMContext<'ty, 'r>,
+        context: &mut VMContext<'ty, 'r>,
     ) -> Result<SysCallResult<M>, EnvironmentError> {
         let mut state = state
             .downcast::<MapState>()
             .map_err(|_| EnvironmentError::InvalidCallbackState)?;
 
-        let key = params
-            .first_mut()
-            .map(StackValue::take)
-            .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
+        let next = (|| {
+            if !matches!(state.receiver.as_ref(heap), RuntimeValue::Primitive(Primitive::Null)) {
+                return Err(EnvironmentError::Static("array replaced during map"));
+            }
 
-        let key = key.into_owned(heap)?;
-        let key = heap.insert(key);
-        let tmp = state.tmp.as_mut_vec(heap)?;
-        tmp.push(key);
+            let result = params
+                .first_mut()
+                .map(StackValue::take)
+                .ok_or(EnvironmentError::InvalidCallbackParameters)?;
+            let value = result.as_ref(heap);
+            let bytes = value.calculate_memory_usage(heap, context.memory_left())?;
+            context.increase_memory_usage(bytes)?;
+            state.memory += bytes;
+            match value {
+                RuntimeValue::Primitive(primitive) if !primitive.is_string() => {}
+                _ => context.charge_bytes(bytes)?,
+            }
 
-        state.index += 1;
+            let value = result.into_owned(heap)?;
+            state.mapped.push(heap.insert(value));
+            Ok(state.array.as_vec()?.get(state.mapped.len()).cloned())
+        })();
 
-        let Some(next) = state.ptr
-            .as_mut_vec(heap)?
-            .get(state.index)
-            .cloned() else {
-                return Ok(SysCallResult::Return(state.tmp))
-            };
-
-        Ok(SysCallResult::ExecuteAndCallback {
-            ptr: state.closure_ptr.clone(),
-            params: vec![next.into()],
-            state,
-            callback_params_len: 1,
-            callback: CallbackType::Sync(map_callback),
-        })
+        match next {
+            Ok(Some(next)) => Ok(SysCallResult::ExecuteAndCallback {
+                ptr: state.closure_ptr.clone(),
+                params: vec![next.into()],
+                state,
+                callback_params_len: 1,
+                callback: CallbackType::Sync(map_callback),
+            }),
+            done => {
+                std::mem::swap(state.receiver.as_mut(heap), &mut state.array);
+                context.decrease_memory_usage(state.memory);
+                done?;
+                Ok(SysCallResult::Return(RuntimeValue::Object(state.mapped).into()))
+            }
+        }
     }
 
+    let mut array = RuntimeValue::default();
+    std::mem::swap(zelf.as_mut(heap), &mut array);
     Ok(SysCallResult::ExecuteAndCallback {
         ptr: key_fn.clone(),
         params: vec![first.into()],
         state: Box::new(MapState {
             closure_ptr: key_fn,
-            index: 0,
-            ptr: zelf.take(),
-            tmp: RuntimeValue::Object(Vec::new()).into(),
+            receiver: zelf.take(),
+            array,
+            mapped: Vec::with_capacity(len),
+            memory,
         }),
         callback_params_len: 1,
         callback: CallbackType::Sync(map_callback),
@@ -492,15 +562,10 @@ fn map<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleMetadata<
 
 struct SortByKeyState {
     closure_ptr: StackValue,
-    index: usize,
-    // actual array
-    ptr: StackValue,
-    // current cache being built
-    // index of original element and its mapped key
-    cache: Vec<(usize, OrdKey)>,
-    // Force the key type
-    kind: Option<OrdKeyKind>,
-    // ascending or descending
+    receiver: StackValue,
+    array: RuntimeValue,
+    cache: Vec<OrdKey>,
+    memory: usize,
     ascending: bool,
 }
 
@@ -529,15 +594,32 @@ impl OrdKey {
         }
     }
 
-    fn from_value(p: RuntimeValue) -> Result<Self, EnvironmentError> {
-        match p {
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U8(v))) => Ok(OrdKey::U8(v)),
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U16(v))) => Ok(OrdKey::U16(v)),
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U32(v))) => Ok(OrdKey::U32(v)),
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(v))) => Ok(OrdKey::U64(v)),
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U128(v))) => Ok(OrdKey::U128(v)),
-            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U256(v))) => Ok(OrdKey::U256(v)),
-            RuntimeValue::Bytes(v) => Ok(OrdKey::Bytes(v)),
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+
+    fn from_value(
+        value: StackValue, heap: &mut Heap, context: &mut VMContext, memory: &mut usize,
+    ) -> Result<Self, EnvironmentError> {
+        match value.as_ref(heap) {
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U8(v))) => Ok(Self::U8(*v)),
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U16(v))) => Ok(Self::U16(*v)),
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U32(v))) => Ok(Self::U32(*v)),
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(v))) => Ok(Self::U64(*v)),
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U128(v))) => Ok(Self::U128(*v)),
+            RuntimeValue::Primitive(Primitive::Integer(PrimitiveInteger::U256(v))) => Ok(Self::U256(*v)),
+            RuntimeValue::Bytes(bytes) => {
+                context.increase_memory_usage(bytes.len())?;
+                *memory += bytes.len();
+                context.charge_bytes(bytes.len())?;
+                let RuntimeValue::Bytes(bytes) = value.into_value(heap) else {
+                    unreachable!("validated byte sort key");
+                };
+                Ok(Self::Bytes(bytes))
+            }
             _ => Err(EnvironmentError::Static("only supports primitive types that implement Ord")),
         }
     }
@@ -560,97 +642,77 @@ fn sort_by_key<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleM
     let zelf = zelf?;
 
     // First we need to prepare a state with all the mapped keys
-    let vec = zelf.as_mut(heap).as_mut_vec()?;
+    let vec = zelf.as_vec(heap)?;
 
     let Some(first) = vec.first().cloned() else {
         return Ok(SysCallResult::None)
     };
 
-    // Len cannot be zero as we checked for first above
-    let len = vec.len() as u64;
-    // n × (log₂n + 5) without float
-    let log2n = len.ilog2() as u64;
-    context.increase_gas_usage(len * (log2n + 5))?;
+    let len = vec.len();
+    let memory = check_sort_budget(len, context)?;
 
     fn sort_by_key_callback<'params, 'ty, 'r, M>(
         state: CallbackState,
         params: FnParams<'params>,
         heap: &mut Heap,
-        _: &mut VMContext<'ty, 'r>,
+        context: &mut VMContext<'ty, 'r>,
     ) -> Result<SysCallResult<M>, EnvironmentError> {
         let mut state = state
             .downcast::<SortByKeyState>()
             .map_err(|_| EnvironmentError::InvalidCallbackState)?;
 
-        let key = params
-            .first_mut()
-            .map(StackValue::take)
-            .ok_or_else(|| EnvironmentError::InvalidCallbackParameters)?;
-
-        let mapped_key = OrdKey::from_value(key.into_owned(heap)?)?;
-
-        let kind = mapped_key.kind();
-        match state.kind {
-            Some(existing_kind) => {
-                if existing_kind != kind {
-                    return Err(EnvironmentError::Static("sort_by_key require that all keys must be of the same type"))
-                }
-            },
-            None => {
-                state.kind = Some(kind);
+        let next = (|| {
+            if !matches!(state.receiver.as_ref(heap), RuntimeValue::Primitive(Primitive::Null)) {
+                return Err(EnvironmentError::Static("array replaced during sort_by_key"));
             }
-        }
+            let key = params
+                .first_mut()
+                .map(StackValue::take)
+                .ok_or(EnvironmentError::InvalidCallbackParameters)?;
+            let key = OrdKey::from_value(key, heap, context, &mut state.memory)?;
+            if state.cache.first().is_some_and(|first| first.kind() != key.kind()) {
+                return Err(EnvironmentError::Static("sort_by_key require that all keys must be of the same type"));
+            }
+            state.cache.push(key);
 
-        state.cache.push((state.index, mapped_key));
-        state.index += 1;
+            let array = state.array.as_mut_vec()?;
+            if let Some(next) = array.get(state.cache.len()).cloned() {
+                return Ok(Some(next));
+            }
 
-        let next = state.ptr
-            .as_mut_vec(heap)?
-            .get(state.index)
-            .cloned();
+            let order = sort_order(&state.cache, state.ascending, context)?;
+            reorder(array, order.into_iter());
+            Ok(None)
+        })();
+
         match next {
-            Some(next) => {
-                Ok(SysCallResult::ExecuteAndCallback {
-                    ptr: state.closure_ptr.clone(),
-                    params: vec![next.into()],
-                    state,
-                    callback_params_len: 1,
-                    callback: CallbackType::Sync(sort_by_key_callback),
-                })
-            },
-            None => {
-                // Cache is built, now we can sort the array based on it
-                let array = state.ptr
-                    .as_mut_vec(heap)?;
-
-                let mut keys = state.cache;
-
-                if keys.len() != array.len() {
-                    return Err(EnvironmentError::Static("SortByKeyState keys and array length mismatch"))
-                }
-
-                if state.ascending {
-                    keys.sort_by(|a, b| a.1.cmp(&b.1));
-                } else {
-                    keys.sort_by(|a, b| b.1.cmp(&a.1));
-                }
-
-                // Now, we need to reorder the original array based on the sorted keys
-                reorder(array, keys.into_iter().map(|(index, _)| index));
+            Ok(Some(next)) => Ok(SysCallResult::ExecuteAndCallback {
+                ptr: state.closure_ptr.clone(),
+                params: vec![next.into()],
+                state,
+                callback_params_len: 1,
+                callback: CallbackType::Sync(sort_by_key_callback),
+            }),
+            done => {
+                std::mem::swap(state.receiver.as_mut(heap), &mut state.array);
+                context.decrease_memory_usage(state.memory);
+                done?;
                 Ok(SysCallResult::None)
             }
         }
     }
 
+    let mut array = RuntimeValue::default();
+    std::mem::swap(zelf.as_mut(heap), &mut array);
     Ok(SysCallResult::ExecuteAndCallback {
         ptr: key_fn.clone(),
         params: vec![first.into()],
         state: Box::new(SortByKeyState {
             closure_ptr: key_fn,
-            index: 0,
-            ptr: zelf.take(),
-            cache: Vec::new(),
-            kind: None,
+            receiver: zelf.take(),
+            array,
+            cache: Vec::with_capacity(len),
+            memory,
             ascending,
         }),
         callback_params_len: 1,
@@ -660,6 +722,143 @@ fn sort_by_key<'metadata, M>(zelf: FnInstance, parameters: FnParams, _: &ModuleM
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_array_callbacks_share_the_same_memory_limit() {
+        use super::*;
+
+        fn resume(result: SysCallResult<()>, heap: &mut Heap, context: &mut VMContext) -> FnReturnType<()> {
+            let SysCallResult::ExecuteAndCallback { state, callback: CallbackType::Sync(callback), .. } = result else {
+                panic!("expected an array callback");
+            };
+            let mut params = vec![RuntimeValue::Bytes(vec![0; 72]).into()];
+            callback(state, &mut params, heap, context)
+        }
+
+        let module = silex_bytecode::Module::new();
+        let environment = EnvironmentBuilder::<()>::default().build();
+        let metadata = ModuleMetadata {
+            module: (&module).into(),
+            environment: (&environment).into(),
+            metadata: (&()).into(),
+        };
+        for sorting in [false, true] {
+            let mut heap = unsafe { Heap::new() };
+            let mut context = VMContext::with_gas_limit(1_000);
+            context.set_memory_price_per_byte(0);
+            context.increase_memory_usage(context.memory_left() - 480).unwrap();
+            let start = |heap: &mut Heap, context: &mut VMContext| {
+                let items = [1u64, 2].map(|value| heap.insert(PrimitiveInteger::U64(value).into()));
+                let mut receiver = StackValue::from(heap.insert(RuntimeValue::Object(items.into())));
+                let mut params = vec![Primitive::Null.into()];
+                if sorting {
+                    params.push(Primitive::Boolean(true).into());
+                    sort_by_key(Ok(&mut receiver), &mut params, &metadata, context, heap).unwrap()
+                } else {
+                    map(Ok(&mut receiver), &mut params, &metadata, context, heap).unwrap()
+                }
+            };
+
+            let outer = start(&mut heap, &mut context);
+            let outer = resume(outer, &mut heap, &mut context).unwrap();
+            let outer_bytes = if sorting { 248 } else { 280 };
+            assert_eq!(context.memory_left(), 480 - outer_bytes);
+            let inner = start(&mut heap, &mut context);
+            assert!(resume(inner, &mut heap, &mut context).is_err());
+            assert_eq!(context.memory_left(), 480 - outer_bytes);
+            assert!(context.get_gas_left() > 900);
+            resume(outer, &mut heap, &mut context).unwrap();
+            assert_eq!(context.memory_left(), 480);
+        }
+    }
+
+    #[test]
+    fn array_map_checks_memory_held_by_previous_results() {
+        use super::*;
+        use silex_types::ValueError;
+
+        let mut heap = unsafe { Heap::new() };
+        let items = [1u64, 2].map(|value| heap.insert(PrimitiveInteger::U64(value).into()));
+        let array = heap.insert(RuntimeValue::Object(items.into()));
+        let mut receiver = array.clone().into();
+        let mut params = vec![Primitive::Null.into()];
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        // The fixed 176-byte output buffer and one 40-byte result fit. Two do not.
+        context.increase_memory_usage(context.memory_left() - 255).unwrap();
+        let module = silex_bytecode::Module::new();
+        let environment = EnvironmentBuilder::<()>::default().build();
+        let metadata = ModuleMetadata {
+            module: (&module).into(),
+            environment: (&environment).into(),
+            metadata: (&()).into(),
+        };
+        let result = map(Ok(&mut receiver), &mut params, &metadata, &mut context, &mut heap).unwrap();
+        let resume = |result, heap: &mut Heap, context: &mut VMContext| {
+            let SysCallResult::ExecuteAndCallback { state, callback: CallbackType::Sync(callback), .. } = result else {
+                panic!("expected a map callback");
+            };
+            let mut params = vec![RuntimeValue::Bytes(vec![0; 8]).into()];
+            callback(state, &mut params, heap, context)
+        };
+
+        let result = resume(result, &mut heap, &mut context).unwrap();
+        assert_eq!(context.memory_left(), 39);
+        assert!(matches!(array.as_ref(&heap), RuntimeValue::Primitive(Primitive::Null)));
+        assert!(matches!(
+            resume(result, &mut heap, &mut context),
+            Err(EnvironmentError::ValueError(ValueError::MaxMemoryReached(40, 39)))
+        ));
+        assert_eq!(context.memory_left(), 255);
+        let items = array.as_ref(&heap).as_vec().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref(&heap).as_u64().unwrap(), 1);
+        assert_eq!(items[1].as_ref(&heap).as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn byte_sort_prepays_for_the_longest_key_on_each_merge_pass() {
+        use super::{sort_order, EnvironmentError, OrdKey, VMContext};
+
+        let keys = [OrdKey::Bytes(vec![2; 17]), OrdKey::Bytes(vec![1]), OrdKey::Bytes(vec![2; 17])];
+        let mut context = VMContext::with_gas_limit(17);
+        assert!(matches!(
+            sort_order(&keys, true, &mut context),
+            Err(EnvironmentError::NotEnoughGas { limit: 17, actual: 18 })
+        ));
+        let mut context = VMContext::with_gas_limit(18);
+        assert_eq!(sort_order(&keys, true, &mut context).unwrap(), [1, 0, 2]);
+        context.reset_usage();
+        assert_eq!(sort_order(&keys, false, &mut context).unwrap(), [0, 2, 1]);
+    }
+
+    #[test]
+    fn byte_keys_check_cumulative_cache_memory_before_copying() {
+        use super::{EnvironmentError, Heap, OrdKey, RuntimeValue, VMContext};
+
+        let mut heap = unsafe { Heap::new() };
+        let key = heap.insert(RuntimeValue::Bytes(vec![0; 16]));
+        let mut context = VMContext::default();
+        context.set_memory_price_per_byte(0);
+        context.increase_memory_usage(context.memory_left() - 31).unwrap();
+        context.increase_memory_usage(16).unwrap();
+        let mut memory = 16;
+        assert!(matches!(
+            OrdKey::from_value(key.clone().into(), &mut heap, &mut context, &mut memory),
+            Err(EnvironmentError::OutOfMemory)
+        ));
+        assert_eq!(memory, 16);
+        assert_eq!(context.memory_left(), 15);
+        assert_eq!(context.current_gas_usage(), 0);
+
+        let mut context = VMContext::with_gas_limit(15);
+        let mut memory = 0;
+        assert!(matches!(
+            OrdKey::from_value(key.into(), &mut heap, &mut context, &mut memory),
+            Err(EnvironmentError::NotEnoughGas { limit: 15, actual: 16 })
+        ));
+        assert_eq!(memory, 0);
+    }
+
     #[test]
     fn test_ord_key_ordering() {
         use super::OrdKey;

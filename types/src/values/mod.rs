@@ -601,6 +601,16 @@ impl Primitive {
     }
 }
 
+// Compare two byte slices for equality, charging gas for the comparison
+pub(crate) fn equal_bytes(left: &[u8], right: &[u8], context: &mut VMContext) -> Result<bool, ValueError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+
+    context.charge_bytes(left.len())?;
+    Ok(left == right)
+}
+
 impl Display for Primitive {
     fn fmt<'fmt>(&self, f: &mut Formatter<'fmt>) -> FmtResult {
         match self {
